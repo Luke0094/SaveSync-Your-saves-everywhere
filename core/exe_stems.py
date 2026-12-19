@@ -213,7 +213,7 @@ NEVER_A_GAME_STEMS = (
 # Two families are deliberately LEFT OUT, and both would cause a real miss:
 #
 # - RUNTIME_STEMS. An interpreter is how a whole class of games runs —
-#   Minecraft IS javaw.exe, Ren'Py IS python. Ignoring the runtime would
+#   a Java game IS javaw.exe, Ren'Py IS python. Ignoring the runtime would
 #   ignore the game.
 # - AMBIGUOUS_TOOL_STEMS. core.watcher reuses this set to veto save-path
 #   components, where "tools"/"patch" are ordinary folder names.

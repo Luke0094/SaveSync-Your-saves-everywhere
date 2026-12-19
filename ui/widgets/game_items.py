@@ -41,16 +41,62 @@ logger = logging.getLogger(__name__)
 
 # Design footprint at 96 DPI — ``library_card_size`` scales with logical DPI.
 _CARD_W0, _CARD_H0 = 186, 240
+# The wide card, for the many games whose covers are wide (a store header, a 16:9 key art): 1.6 to 1, between the
+# 4:3 and 16:9 most of them are, so either loses little to the crop. As tall as the info box needs.
+_WIDE_W0, _WIDE_H0 = 304, 190
+CARD_FORMATS = ("portrait", "wide")
+
+
+def library_card_format() -> str:
+    """The card view's format the person chose: "portrait" (the classic card) or "wide"."""
+    fmt = get_config().get("library_card_format", "portrait")
+    return fmt if fmt in CARD_FORMATS else "portrait"
+
+
+# The framing of a cover is kept per view: the classic card, the wide card and the list's square thumbnail crop the
+# same picture to different shapes, so one view's framing is not another's.
+COVER_VIEWS = ("classic", "wide", "list")
+_COVER_FIELD = {"classic": "cover_focus", "wide": "cover_focus_wide", "list": "cover_focus_list"}
+# The frame each view's framing is edited in, at 100%: the card itself, or the thumbnail drawn larger.
+COVER_FRAMES = {"classic": (_CARD_W0, _CARD_H0), "wide": (_WIDE_W0, _WIDE_H0), "list": (160, 160)}
+
+
+def cover_focus_for(entry, view: str) -> str:
+    """The framing *view* shows for *entry*: its own, else the classic one (what every view used to share)."""
+    own = getattr(entry, _COVER_FIELD.get(view, "cover_focus"), "") or ""
+    return own or getattr(entry, "cover_focus", "") or "center"
+
+
+def set_cover_focus_for(entry, view: str, focus: str) -> None:
+    """Set *view*'s framing, and only that: a view still showing the classic framing keeps the one it shows, so
+    changing the classic card's framing does not move the wide card's or the list's."""
+    if view not in _COVER_FIELD:
+        view = "classic"
+    if view == "classic":
+        shown = getattr(entry, "cover_focus", "") or "center"
+        for other in ("wide", "list"):
+            if not getattr(entry, _COVER_FIELD[other], ""):
+                setattr(entry, _COVER_FIELD[other], shown)
+        entry.cover_focus = focus or "center"
+    else:
+        setattr(entry, _COVER_FIELD[view], focus or "center")
+
+
+def card_cover_view() -> str:
+    """The view the library's cards are in: "wide" or "classic"."""
+    return "wide" if library_card_format() == "wide" else "classic"
 
 
 def library_card_size(host=None) -> tuple[int, int]:
-    """Library grid card size for the current screen DPI."""
+    """Library grid card size for the current screen DPI, in the chosen format."""
+    if library_card_format() == "wide":
+        return scaled(_WIDE_W0, host), scaled(_WIDE_H0, host)
     return scaled(_CARD_W0, host), scaled(_CARD_H0, host)
 
 
 _IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".ico", ".avif"}
 
-STATUS_ICONS  = {"synced":"✓","pending":"⟳","conflict":"⚠","local_only":"💾","cloud_only":"☁","no_saves":"—","provisional":"◌","ambiguous":"❔","review_pending":"🔍","details":"≠","playing":"▶"}
+STATUS_ICONS  = {"synced":"✓","pending":"⟳","conflict":"⚠","local_only":"💾","cloud_only":"☁","no_saves":"—","provisional":"◌","ambiguous":"❔","review_pending":"🔍","details":"≠","update":"⬆","playing":"▶"}
 
 # Each sort criterion's own "natural" direction — what its underlying
 # comparison already produces before any user-chosen reversal. Newest/most
@@ -73,6 +119,8 @@ _STATUS_PALETTE_KEY = {
     # Not a sync state either, and no warning: another PC has different values for this game's details (see
     # _display_sync_status) - the quieter colour of "provisional", something to look at when there is time.
     "details": "provisional",
+    # Not a sync state either: a newer version of the game is out (core.update_watch) - news, not a problem.
+    "update": "accent",
     # Not a sync state: it REPLACES one for as long as a game is running.
     # See _display_sync_status.
     "playing": "accent",
@@ -100,6 +148,8 @@ def _display_sync_status(entry, playing: bool = False) -> str:
                 return "details"
         except Exception:
             pass
+        if _has_update_news(entry):
+            return "update"
     return status
 
 
@@ -165,6 +215,15 @@ def _sync_display_bucket(entry, playing: bool = False) -> str:
     except Exception:
         pass
     return "no_saves"
+
+def _has_update_news(entry) -> bool:
+    """A newer version of *entry* is out and the player has not read about it yet (core.update_watch)."""
+    try:
+        from core.update_watch import pending_news
+        return pending_news(entry) is not None
+    except Exception:
+        return False
+
 
 def _has_unsynced_details(entry) -> bool:
     """Another PC has different values for *entry*'s details, not picked yet (whatever the badge shows)."""
@@ -254,6 +313,12 @@ def _cache_image_files(entry: GameEntry) -> set[str]:
     return found
 
 
+def _path_key(path: str) -> str:
+    """One key per file however its path is written (slashes, "..", case): the cover kept on the card and the
+    same file found in its folder must not count as two pictures of the carousel."""
+    return os.path.normcase(os.path.normpath(str(path)))
+
+
 def _find_all_game_images(entry: GameEntry) -> list[str]:
     """Search near exe_path for ALL image files that look like game covers.
     Returns a list of paths sorted by relevance (best match first)."""
@@ -270,7 +335,7 @@ def _find_all_game_images(entry: GameEntry) -> list[str]:
 
     # Icon-cache folder(s) — scanned regardless of exe_path so images dropped
     # into the cache show up even for entries with no executable set.
-    seen_lower = {p.lower() for p in results}
+    seen_lower = {_path_key(p) for p in results}
     for cache_dir in _icon_cache_dirs(entry):
         try:
             if not cache_dir.exists():
@@ -278,9 +343,9 @@ def _find_all_game_images(entry: GameEntry) -> list[str]:
             for f in cache_dir.iterdir():
                 if f.is_file() and f.suffix.lower() in _IMG_EXTS:
                     fp = str(f)
-                    if fp.lower() in seen_lower:
+                    if _path_key(fp) in seen_lower:
                         continue
-                    seen_lower.add(fp.lower())
+                    seen_lower.add(_path_key(fp))
                     results.append(fp)
         except OSError:
             pass
@@ -317,8 +382,8 @@ def _find_all_game_images(entry: GameEntry) -> list[str]:
         candidates.sort(key=lambda x: x[0], reverse=True)
         for _, f in candidates:
             fp = str(f)
-            if fp.lower() not in seen_lower:
-                seen_lower.add(fp.lower())
+            if _path_key(fp) not in seen_lower:
+                seen_lower.add(_path_key(fp))
                 results.append(fp)
     return results
 
@@ -1081,6 +1146,17 @@ class _GameItemMixin:
         if _has_unsynced_details(self._entry):
             menu.addAction(t("library.review_details"),
                             lambda: self.review_details_requested.emit(self._entry.id))
+        if _has_update_news(self._entry):
+            menu.addAction(t("library.update_news"),
+                            lambda: self.update_news_requested.emit(self._entry.id))
+        try:
+            from core.update_watch import ready
+            _watched = ready(self._entry)
+        except Exception:
+            _watched = False
+        if _watched:
+            menu.addAction(t("library.update_check_now"),
+                            lambda: self.update_check_requested.emit(self._entry.id))
         menu.addSeparator()
         self._add_folder_submenu(menu)
         menu.addAction(t("library.edit"),        lambda: self.edit_requested.emit(self._entry.id))
@@ -1160,150 +1236,93 @@ class _GameItemMixin:
     def _web_search_game(self, game_id: str):
         _web_search_game_dialog(self, game_id)
 
+    def _cover_view(self) -> str:
+        """Which view this item is: "classic", "wide" or "list" - whose framing it shows and edits."""
+        return "classic"
+
     def _show_cover_focus_dialog(self):
-        """Show a dialog with a 3x3 grid to select cover focus position."""
-        from PySide6.QtWidgets import QDialog, QGridLayout, QPushButton, QLabel
-        from PySide6.QtCore import QEvent
-        
+        """The nine framings of the cover, previewed in the shape of the view this item is in: picking one sets that
+        view's framing only (the classic card, the wide card and the list each keep their own)."""
+        from PySide6.QtWidgets import QDialog, QGridLayout, QLayout, QPushButton, QLabel
+        from ui.helpers import display_scale
+
+        view = self._cover_view()
         dialog = QDialog(self)
-        dialog.setWindowTitle(t("library.adjust_cover_focus"))
-        dialog.setFixedSize(scaled(320, dialog), scaled(380, dialog))
-        
+        dialog.setWindowTitle(f"{t('library.adjust_cover_focus')} — {t(f'library.cover_view_{view}')}")
         layout = QVBoxLayout(dialog)
+        layout.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
-        
-        # Instructions
+
         info = QLabel(t("library.cover_focus_instruction"))
         info.setWordWrap(True)
         info.setObjectName("dialog_intro")
         layout.addWidget(info)
-        
-        # Load the original image once for all previews
+        which = QLabel(t("library.cover_focus_for_view", view=t(f"library.cover_view_{view}")))
+        which.setWordWrap(True)
+        which.setObjectName("review_when")
+        layout.addWidget(which)
+
         original_px = None
         if self._img_path:
             try:
                 original_px = _load_pixmap_any(self._img_path)
             except Exception:
-                pass
-        
-        # 3x3 grid of buttons showing preview
+                original_px = None
+
         grid_layout = QGridLayout()
         grid_layout.setSpacing(8)
-        
         focus_positions = [
             "top-left", "top-center", "top-right",
             "center-left", "center", "center-right",
             "bottom-left", "bottom-center", "bottom-right"
         ]
-        
-        current_focus = getattr(self._entry, 'cover_focus', 'center')
-        
-        # Use same aspect ratio as actual card (186x240) but half resolution for performance
-        card_w, card_h = library_card_size(self)
-        preview_w, preview_h = card_w // 2, card_h // 2  # 93x120
-        button_w, button_h = scaled(100, self), scaled(125, self)
-        
-        scaled_px = None
-        if original_px and not original_px.isNull():
-            scaled_px = scaled_for_screen(
-                original_px, preview_w, preview_h,
-                Qt.AspectRatioMode.KeepAspectRatioByExpanding)
-        
-        # Event filter for hover effects
-        buttons = []
-        
-        class HoverFilter(QObject):
-            def __init__(self, normal_style, hover_style):
-                super().__init__()
-                self.normal_style = normal_style
-                self.hover_style = hover_style
-            
-            def eventFilter(self, obj, event):
-                if event.type() == QEvent.Type.Enter:
-                    obj.setStyleSheet(self.hover_style)
-                elif event.type() == QEvent.Type.Leave:
-                    obj.setStyleSheet(self.normal_style)
-                return super().eventFilter(obj, event)
-        
+        current_focus = cover_focus_for(self._entry, view)
+        # Each preview in the view's own shape, as big as fits a 140x120 box: the classic card at half size, the
+        # wide card and the square thumbnail at the same height or width.
+        fw, fh = COVER_FRAMES[view]
+        k = min(scaled(140, self) / fw, scaled(120, self) / fh)
+        preview_w, preview_h = max(1, int(fw * k)), max(1, int(fh * k))
+        pad = scaled(5, self)
+        dpr = display_scale()
         for i, pos in enumerate(focus_positions):
             btn = QPushButton()
-            btn.setFixedSize(button_w, button_h)  # Slightly larger than preview for visible borders
+            btn.setFixedSize(preview_w + 2 * pad, preview_h + 2 * pad)
             btn.setCheckable(True)
             btn.setChecked(pos == current_focus)
-            
-            # Create preview with this focus from the pre-scaled image
-            if scaled_px:
-                # Calculate crop offset based on focus position (same logic as _make_pixmap)
-                extra_w = max(0, scaled_px.width() - preview_w)
-                extra_h = max(0, scaled_px.height() - preview_h)
-                
-                x_off = extra_w // 2
-                y_off = extra_h // 2
-                
-                if "left" in pos:
-                    x_off = 0
-                elif "right" in pos:
-                    x_off = extra_w
-                
-                if "top" in pos:
-                    y_off = 0
-                elif "bottom" in pos:
-                    y_off = extra_h
-                
-                preview = scaled_px.copy(x_off, y_off, preview_w, preview_h)
-                icon = QIcon(preview)
-                btn.setIcon(icon)
-                # Add margin so icon doesn't fill entire button - borders will be visible
-                btn.setIconSize(preview.size())
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            if original_px is not None and not original_px.isNull():
+                # The same render the cards use, so the preview is what the card will show.
+                btn.setIcon(QIcon(render_cover(original_px, preview_w, preview_h, pos, dpr)))
+                btn.setIconSize(QSize(preview_w, preview_h))
             else:
                 btn.setText("🖼️")
-            
-            # Custom hover effect using event filter
-            padding = (button_w - preview_w) // 2
-            normal_style = (
-                f"QPushButton{{background:{palette('bg_elevated')};border:1px solid {palette('border')};border-radius:6px;padding:{padding}px;}}"
-                f"QPushButton:checked{{border:2px solid {palette('accent')};}}"
-            )
-            hover_style = (
-                f"QPushButton{{background:{palette('bg_hover')};border:1px solid {palette('accent')};border-radius:6px;padding:{padding}px;}}"
-                f"QPushButton:checked{{border:2px solid {palette('accent')};}}"
-            )
-            btn.setStyleSheet(normal_style)
-            
-            hover_filter = HoverFilter(normal_style, hover_style)
-            btn.installEventFilter(hover_filter)
-            
+            btn.setStyleSheet(
+                f"QPushButton{{background:{palette('bg_elevated')};border:1px solid {palette('border')};"
+                f"border-radius:6px;padding:0px;}}"
+                f"QPushButton:hover{{background:{palette('bg_hover')};border:1px solid {palette('accent')};}}"
+                f"QPushButton:checked{{border:2px solid {palette('accent')};}}")
             btn.clicked.connect(lambda checked=False, p=pos: self._set_cover_focus(p, dialog))
-            
-            buttons.append((btn, hover_filter))
-            
-            row = i // 3
-            col = i % 3
-            grid_layout.addWidget(btn, row, col)
-        
+            grid_layout.addWidget(btn, i // 3, i % 3)
         layout.addLayout(grid_layout)
 
         # ── Custom framing ────────────────────────────────────────────────────
-        # The grid covers "which ninth"; anything else (pan, zoom, fit mode)
-        # lives in the editor below, opened in place on the same dialog.
+        # The grid covers "which ninth"; anything else (pan, zoom, fit mode) lives in the editor, in the same shape.
         custom_btn = QPushButton(t("library.cover_focus_custom"))
         custom_btn.setStyleSheet(
             f"QPushButton{{background:{palette('bg_elevated')};color:{palette('text')};"
             f"border:1px solid {palette('border')};border-radius:6px;padding:7px;font-size:{scaled(12, self)}px;}}"
             f"QPushButton:hover{{border-color:{palette('accent')};}}"
         )
-        _current_is_custom = str(current_focus).lower().startswith("custom:")
-        if _current_is_custom:
+        if str(current_focus).lower().startswith("custom:"):
             custom_btn.setText(f"{t('library.cover_focus_custom')} ✓")
         custom_btn.clicked.connect(lambda: self._show_cover_custom_editor(dialog, original_px))
         layout.addWidget(custom_btn)
-        layout.addStretch()
 
         dialog.exec()
 
     def _show_cover_custom_editor(self, parent_dialog, original_px):
-        """Free framing (pan / zoom / fill-fit-stretch) for this cover."""
+        """Free framing (pan / zoom / fill-fit-stretch) for this cover, in this view's shape."""
         from PySide6.QtWidgets import QDialog, QPushButton
         from ui.modal_helpers import information_window_modal
         from ui.widgets.cover_editor import CoverCustomEditor
@@ -1313,15 +1332,16 @@ class _GameItemMixin:
                 self, t("library.adjust_cover_focus"), t("library.cover_no_image"))
             return
 
+        view = self._cover_view()
         dlg = QDialog(self)
-        dlg.setWindowTitle(t("library.cover_focus_custom"))
+        dlg.setWindowTitle(f"{t('library.cover_focus_custom')} — {t(f'library.cover_view_{view}')}")
         vbox = QVBoxLayout(dlg)
         vbox.setContentsMargins(16, 16, 16, 16)
         vbox.setSpacing(12)
 
         editor = CoverCustomEditor(
             original_px, game_name=_clean_tag_display(self._entry.name),
-            focus=getattr(self._entry, "cover_focus", "center"), parent=dlg)
+            focus=cover_focus_for(self._entry, view), parent=dlg, view=view)
         vbox.addWidget(editor)
 
         btn_row = QHBoxLayout()
@@ -1336,16 +1356,17 @@ class _GameItemMixin:
         vbox.addLayout(btn_row)
 
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            # Same commit path as a preset click, so the card refreshes and the
-            # preset dialog closes behind it.
+            # Same commit path as a preset click, so the item refreshes and the preset dialog closes behind it.
             self._set_cover_focus(editor.focus_string(), parent_dialog)
 
     def _set_cover_focus(self, focus: str, dialog):
-        """Set the cover focus and update the entry."""
-        self._entry.cover_focus = focus
-        lib = get_library()
-        lib.update_game(self._entry)
-        self._update_cover()
+        """Set this view's framing (only this view's) and save the entry."""
+        set_cover_focus_for(self._entry, self._cover_view(), focus)
+        get_library().update_game(self._entry)
+        try:
+            self._update_cover()
+        except (AttributeError, RuntimeError):
+            logger.debug("cover refresh after a framing change failed", exc_info=True)
         dialog.accept()
 
     def set_playing(self, is_playing: bool):
@@ -1374,6 +1395,8 @@ class GameCard(_GameItemMixin, QFrame, ThemedMixin):
     detail_requested = Signal(str)
     review_provisional_requested = Signal(str)
     review_details_requested = Signal(str)       # "values not in sync": pick from another PC's (MainWindow)
+    update_news_requested = Signal(str)          # "new version available": read it (MainWindow)
+    update_check_requested = Signal(str)         # "check for a new version now" (MainWindow)
     cheats_requested = Signal(str)
     add_to_library_requested = Signal(str)    # a not installed game's card (see set_archived)
 
@@ -1409,13 +1432,58 @@ class GameCard(_GameItemMixin, QFrame, ThemedMixin):
         self._hover_timer = QTimer(self)
         self._hover_timer.setInterval(100)
         self._hover_timer.timeout.connect(self._hover_sync)
+        self._card_hovered = False      # between the start of a hover and its end, whichever way it ended
+        self._hover_misses = 0          # pointer readings off the card in a row (see _hover_sync)
+        # Moves while no button is held come here too, so a hover that ended while the pointer stayed on the card
+        # (no new enter event will come for it) starts again at the next move: see mouseMoveEvent.
+        self.setMouseTracking(True)
         self._build()
 
     # ── Hover slideshow ───────────────────────────────────────────────────────
     def enterEvent(self, event):
         super().enterEvent(event)
-        if getattr(self, '_dragging', False) or bool(_active_drag):
+        if self._drag_in_progress():
             return
+        self._start_hover()
+
+    def mouseMoveEvent(self, event):
+        if (not event.buttons() and not self._card_hovered and self.isVisible()
+                and not self._drag_in_progress()):
+            # The pointer is on the card, but its hover ended without it leaving (a reading lost on the way,
+            # a dialog that took the leave): no enter will come for it, so the move starts it again.
+            self._start_hover()
+        super().mouseMoveEvent(event)
+
+    def _drag_in_progress(self) -> bool:
+        """A drag of this card or another is going on. One whose release never came (a dialog or a menu opened
+        mid-drag took it) is not: with no button held there is no drag, and leaving it marked kept this card -
+        or every card - from ever starting its pictures again."""
+        if QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
+            return bool(getattr(self, '_dragging', False) or _active_drag)
+        if getattr(self, '_dragging', False):
+            self._dragging = False
+            self._drag_start = None
+            try:
+                self.setGraphicsEffect(None)
+            except RuntimeError:
+                pass
+        if _active_drag:
+            self._cancel_drag()
+        return False
+
+    def _start_hover(self):
+        self._card_hovered = True
+        self._hover_misses = 0
+        self._begin_carousel()
+        # A look at SaveSync's own working files, now that somebody is about to use a game (at
+        # most every ten minutes, however many cards the pointer goes over): see ui.data_guard.
+        from ui import data_guard
+        data_guard.request("hover", hover=True)
+        self._hover_timer.start()
+        self._hover_sync()
+
+    def _begin_carousel(self):
+        """The pictures of the game, from the first, cycling while there is more than one."""
         # Keep the slideshow list in sync with the icon cache on every hover:
         # drop images deleted since the last scan, and force a full re-scan
         # when the cache folder holds images we don't know about yet (a cheap
@@ -1444,12 +1512,20 @@ class GameCard(_GameItemMixin, QFrame, ThemedMixin):
             self._update_dot_highlight()
             if n > 1:
                 self._slideshow_timer.start()
-        # A look at SaveSync's own working files, now that somebody is about to use a game (at
-        # most every ten minutes, however many cards the pointer goes over): see ui.data_guard.
-        from ui import data_guard
-        data_guard.request("hover", hover=True)
-        self._hover_timer.start()
-        self._hover_sync()
+
+    def _resume_carousel(self, before: list):
+        """The card was refreshed while hovered: the same pictures carry on where they were, others start over -
+        never the carousel left stopped with the pointer still on the card."""
+        images = _find_all_game_images(self._entry)
+        if images and images == before:
+            self._all_images = images
+            if len(images) > 1 and not self._slideshow_timer.isActive():
+                self._slideshow_timer.start()
+            return
+        self._slideshow_timer.stop()
+        self._stop_cover_fade()
+        self._all_images = images
+        self._begin_carousel()
 
     def leaveEvent(self, event):
         super().leaveEvent(event)
@@ -1466,8 +1542,14 @@ class GameCard(_GameItemMixin, QFrame, ThemedMixin):
             return
         pos = self._pointer_pos()
         if not self.rect().contains(pos):
-            self._end_hover()
+            # Two readings off the card in a row, not one: a reading taken while the window moves between
+            # screens of different scale can land outside with the pointer on the card. (A real leave ends
+            # the hover at once, through leaveEvent.)
+            self._hover_misses += 1
+            if self._hover_misses >= 2:
+                self._end_hover()
             return
+        self._hover_misses = 0
         self._name_lbl.set_hover(True)
         self._version_lbl.set_hover(True)
         if self._entry.description or self._entry.tags:
@@ -1478,6 +1560,8 @@ class GameCard(_GameItemMixin, QFrame, ThemedMixin):
                 ctl.start()
 
     def _end_hover(self):
+        self._card_hovered = False
+        self._hover_misses = 0
         self._hover_timer.stop()
         self._slideshow_timer.stop()
         self._stop_cover_fade()
@@ -1611,7 +1695,7 @@ class GameCard(_GameItemMixin, QFrame, ThemedMixin):
         from_idx = self._slideshow_idx
         self._slideshow_idx = (self._slideshow_idx + 1) % len(self._all_images)
         path = self._all_images[self._slideshow_idx]
-        focus = getattr(self._entry, 'cover_focus', 'center')
+        focus = cover_focus_for(self._entry, self._cover_view())
         px = _make_pixmap(path, getattr(self, "_cw", _CARD_W0),
                           getattr(self, "_ch", _CARD_H0), focus)
         if px and not px.isNull():
@@ -1675,7 +1759,7 @@ class GameCard(_GameItemMixin, QFrame, ThemedMixin):
         else:
             from_px = None
             if from_path:
-                focus = getattr(self._entry, 'cover_focus', 'center')
+                focus = cover_focus_for(self._entry, self._cover_view())
                 from_px = _make_pixmap(
                     from_path, getattr(self, "_cw", _CARD_W0),
                     getattr(self, "_ch", _CARD_H0), focus)
@@ -1701,7 +1785,7 @@ class GameCard(_GameItemMixin, QFrame, ThemedMixin):
                 # proportions match image 0 and the next fade starts clean.
                 path = (self._all_images[self._slideshow_idx]
                         if self._all_images else None)
-                focus = getattr(self._entry, 'cover_focus', 'center')
+                focus = cover_focus_for(self._entry, self._cover_view())
                 settled = _make_pixmap(
                     path, getattr(self, "_cw", _CARD_W0),
                     getattr(self, "_ch", _CARD_H0), focus) if path else None
@@ -1779,8 +1863,10 @@ class GameCard(_GameItemMixin, QFrame, ThemedMixin):
         self._dots_bar.setFixedHeight(scaled(20, self))
         self._dots_bar.setMinimumWidth(scaled(40, self))
         self._dots_bar.setVisible(False)
-        bottom_y = int(round(ch * 130 / 240))
-        bottom_h = max(scaled(90, self), ch - bottom_y)
+        # (the info box as tall as on the classic card, whichever format: on a wide card it takes the lower part
+        # and the picture keeps the rest)
+        bottom_h = max(scaled(90, self), int(round(ch * 110 / 240)) if ch >= cw else scaled(98, self))
+        bottom_y = ch - bottom_h
         self._dots_y = max(scaled(8, self), bottom_y - scaled(26, self))
         self._dots_bar.move(0, self._dots_y)
         self._dots_bar.adjustSize()
@@ -2003,8 +2089,11 @@ class GameCard(_GameItemMixin, QFrame, ThemedMixin):
         color_key = _get_folder_color_by_path(folders, cat)
         return palette(color_key) if color_key else ""
 
+    def _cover_view(self) -> str:
+        return "wide" if getattr(self, "_cw", 0) > getattr(self, "_ch", 1) else "classic"
+
     def _update_cover(self):
-        focus = getattr(self._entry, 'cover_focus', 'center')
+        focus = cover_focus_for(self._entry, self._cover_view())
         px = _make_pixmap(
             self._img_path, getattr(self, "_cw", _CARD_W0),
             getattr(self, "_ch", _CARD_H0), focus)
@@ -2021,6 +2110,7 @@ class GameCard(_GameItemMixin, QFrame, ThemedMixin):
         # Invalidate the cached slideshow list so images added or deleted since
         # the last scan (e.g. after editing details, or clearing the icon cache)
         # are re-picked-up on the next hover instead of cycling stale frames.
+        before = list(self._all_images)
         self._all_images = []
         new_img = _find_game_image(entry)
         # No cover: the placeholder is the program's icon, so it follows the
@@ -2028,6 +2118,10 @@ class GameCard(_GameItemMixin, QFrame, ThemedMixin):
         if new_img != self._img_path or new_img is None:
             self._img_path = new_img
             self._update_cover()
+        if self._card_hovered:
+            # (hovered: the pictures go on - the list emptied above stopped the slideshow at its next tick, and
+            # no new enter would have started it again while the pointer stayed on the card)
+            self._resume_carousel(before)
         self._apply_title()
         self._apply_status()   # self._entry already == entry (set above)
         self._playtime_lbl.set_entry(entry)
@@ -2056,6 +2150,8 @@ class GameRow(_GameItemMixin, QFrame, ThemedMixin):
     detail_requested = Signal(str)
     review_provisional_requested = Signal(str)
     review_details_requested = Signal(str)       # "values not in sync": pick from another PC's (MainWindow)
+    update_news_requested = Signal(str)          # "new version available": read it (MainWindow)
+    update_check_requested = Signal(str)         # "check for a new version now" (MainWindow)
     cheats_requested = Signal(str)
     add_to_library_requested = Signal(str)    # a not installed game's row (see set_archived)
 
@@ -2081,12 +2177,8 @@ class GameRow(_GameItemMixin, QFrame, ThemedMixin):
         _th = scaled(48, self)
         self._thumb.setFixedSize(_th, _th)
         self._thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        focus = getattr(self._entry, 'cover_focus', 'center')
-        px = _make_pixmap(self._img_path, _th, _th, focus)
-        if px:
-            self._thumb.setPixmap(px)
-        else:
-            _show_placeholder(self._thumb, self._entry, scaled(32, self))
+        self._shown_list_focus = None
+        self._update_cover()
         row.addWidget(self._thumb)
 
         # Folder color dot
@@ -2361,17 +2453,29 @@ class GameRow(_GameItemMixin, QFrame, ThemedMixin):
             hover_short=(f"▶ {self._entry.get_last_session_formatted()}" if _pt_hover else ""),
         )
 
+    def _cover_view(self) -> str:
+        return "list"
+
+    def _update_cover(self):
+        """The square thumbnail, in the list's own framing."""
+        focus = cover_focus_for(self._entry, "list")
+        side = self._thumb.width() or scaled(48, self)
+        px = _make_pixmap(self._img_path, side, side, focus)
+        if px:
+            self._thumb.setPixmap(px)
+            self._thumb.setText("")
+        else:
+            _show_placeholder(self._thumb, self._entry, scaled(32, self))
+        self._shown_list_focus = focus
+
     def refresh(self, entry: GameEntry):
         self._entry = entry
         new_img = _find_game_image(entry)
         if new_img != self._img_path or new_img is None:
             self._img_path = new_img
-            focus = getattr(entry, 'cover_focus', 'center')
-            px = _make_pixmap(new_img, 48, 48, focus)
-            if px:
-                self._thumb.setPixmap(px)
-            else:
-                _show_placeholder(self._thumb, entry, scaled(32, self))
+            self._shown_list_focus = None
+        if self._shown_list_focus != cover_focus_for(entry, "list"):
+            self._update_cover()
         self._name_lbl.setText(_clean_tag_display(entry.name))
         self._name_lbl.setToolTip(_clean_tag_display(entry.name))
         self._played_lbl.setText(f"{t('library.last_played')}: {_fmt_dt(entry.last_played)}")

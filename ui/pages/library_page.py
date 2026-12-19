@@ -148,6 +148,8 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
     launch_requested   = Signal(str)
     review_provisional_requested = Signal(str)
     review_details_requested = Signal(str)      # "values not in sync": another PC's details to pick from
+    update_news_requested = Signal(str)         # "new version available": read it
+    update_check_requested = Signal(str)        # "check for a new version now"
     cheats_requested   = Signal(str)
     # The "Not installed" view (core.archive_games): its cards ask for their card to be edited, or for the
     # game to be put back into the library.
@@ -304,6 +306,12 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
         self._list_btn.setFixedSize(scaled(30, self), scaled(30, self))
         self._list_btn.setToolTip(t("tooltips.list_view"))
         self._list_btn.clicked.connect(lambda: self._set_view("list"))
+
+        # The card format - the classic card, or a wide one for wide covers - under the card button itself, on
+        # hover: it qualifies the cards, so it belongs to their button rather than to a third one beside it.
+        from ui.widgets.hover_menu import HoverChoices
+        self._format_menu = HoverChoices(self._card_btn, self, self._card_format_choices)
+        self._sync_format_btn()
 
         top.addWidget(self._card_btn)
         top.addWidget(self._list_btn)
@@ -501,7 +509,43 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
             return
         self._view_mode = mode
         self._apply_view_btn_styles()
+        self._sync_format_btn()
         self._rebuild_view()
+
+    def _sync_format_btn(self):
+        """The card button's tooltip names the format the cards are in; the hover row is re-read when open."""
+        from ui.widgets.game_items import library_card_format
+        wide = library_card_format() == "wide"
+        self._card_btn.setToolTip(f"{t('tooltips.card_view')} — "
+                                  f"{t('tooltips.card_format_wide' if wide else 'tooltips.card_format_portrait')}")
+        menu = getattr(self, "_format_menu", None)
+        if menu is not None:
+            menu.refresh()
+
+    def _card_format_choices(self):
+        # (no tooltips on the two: one would open over its neighbour in the row, and the labels say it all)
+        from ui.widgets.game_items import library_card_format
+        wide = library_card_format() == "wide"
+        return [(f"{t('buttons.card_format_portrait_icon')}  {t('library.card_format_classic')}",
+                 "", not wide, lambda: self._set_card_format("portrait")),
+                (f"{t('buttons.card_format_wide_icon')}  {t('library.card_format_wide')}",
+                 "", wide, lambda: self._set_card_format("wide"))]
+
+    def _set_card_format(self, fmt: str):
+        """A format picked from the card button's hover row: the cards, in that format (from the list view too)."""
+        from ui.widgets.game_items import library_card_format
+        changed = library_card_format() != fmt
+        if changed:
+            get_config().set("library_card_format", fmt)
+        self._sync_format_btn()
+        if self._view_mode != "card":
+            self._set_view("card")
+        elif changed:
+            self._rebuild_view()
+
+    def _toggle_card_format(self):
+        from ui.widgets.game_items import library_card_format
+        self._set_card_format("portrait" if library_card_format() == "wide" else "wide")
 
     def _apply_view_btn_styles(self):
         """Highlight the active view-toggle button. State (view mode) + palette
@@ -912,7 +956,8 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
             return w
         for sig in ("backup_requested","restore_requested","remove_requested",
                     "edit_requested","sync_requested","launch_requested",
-                    "review_provisional_requested", "review_details_requested", "cheats_requested"):
+                    "review_provisional_requested", "review_details_requested", "cheats_requested",
+                    "update_news_requested", "update_check_requested"):
             getattr(w, sig).connect(getattr(self, sig))
         w.detail_requested.connect(self._on_detail_requested)
         try:
@@ -1285,8 +1330,8 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
             result = sorted(games, key=lambda g: g.playtime_seconds, reverse=True)
         elif criterion == "status":
             # (each state its own place: "values not in sync" after the syncs waiting, before the calm states)
-            order = {"ambiguous": 0, "review_pending": 1, "conflict": 2, "pending": 3, "details": 4, "local_only": 5,
-                     "synced": 6, "cloud_only": 7, "no_saves": 8, "provisional": 9}
+            order = {"ambiguous": 0, "review_pending": 1, "conflict": 2, "pending": 3, "details": 4, "update": 4.5,
+                     "local_only": 5, "synced": 6, "cloud_only": 7, "no_saves": 8, "provisional": 9}
             result = sorted(games, key=lambda g: order.get(_display_sync_status(g), 10))
         elif criterion == "last_backup":
             result = sorted(games, key=lambda g: g.last_backed_up or "", reverse=True)
@@ -1340,6 +1385,7 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
         self._empty_lbl.setText(t("library.empty"))
         self._card_btn.setToolTip(t("tooltips.card_view"))
         self._list_btn.setToolTip(t("tooltips.list_view"))
+        self._sync_format_btn()
         self._populate_sort_combo()
         self._update_sort_dir_btn()
         self._page_size_combo.update_locale()

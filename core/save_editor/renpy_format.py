@@ -93,6 +93,35 @@ class RenpyFormat(_Format):
     def set_field(self, path: tuple, value) -> None:
         self._save.set_value(path[0], value)
 
+    def table_at(self, path: tuple):
+        return self._save.table_at(path[0]) if path else None
+
+    def add_entry(self, container, key, value) -> None:
+        from core.engines.renpy import RenpyError
+        try:
+            self._save.add_entry(container, key, value)
+        except RenpyError as e:
+            raise SaveEditorError(str(e)) from e
+
+    def remove_entry(self, container, key) -> None:
+        self._save.remove_entry(container, key)
+
+    def item_lists(self) -> list:
+        return self._save.item_lists()
+
+    def add_row(self, container, ref, count: int) -> None:
+        from core.engines.renpy import RenpyError
+        try:
+            self._save.add_row(container, ref, count)
+        except RenpyError as e:
+            raise SaveEditorError(str(e)) from e
+
+    def remove_row(self, container) -> None:
+        self._save.remove_row(container)
+
+    def row_counts(self, container) -> dict:
+        return self._save.row_counts(container)
+
     def aliases(self) -> list:
         """Where the same object is kept in more than one place, so values that
         belong to one thing can be told apart from values that merely share

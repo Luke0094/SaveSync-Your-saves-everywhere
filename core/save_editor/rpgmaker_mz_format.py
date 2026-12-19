@@ -8,6 +8,7 @@ from .json_format import JsonFormat
 
 
 class RpgMakerMzFormat(JsonFormat):
+    fixed_lists = True       # (JsonFormat.table_at: its lists are the engine's own structures)
     name = "RPG Maker MZ"
     engine = "RPG Maker MV/MZ"
     verify_exact = True

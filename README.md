@@ -43,6 +43,7 @@ involved at all.
 | Keep two PCs in step, or merge two cards of one game | [Using more than one PC](#using-more-than-one-pc) · [Programs, versions and merging](#programs-versions-and-merging) |
 | Find, or put back, a game I removed from the library | [Not installed games](#not-installed-games) |
 | Fill a game's details, tags and pictures from the web | [Web metadata search](#web-metadata-search) |
+| Know when a game I play gets a new version | [New versions](#new-versions) |
 | Send a save, a file or a folder to a friend | [P2P save transfer](#p2p-save-transfer) → [Sending](#sending) · [Receiving](#receiving) · [Friends](#friends) |
 | Chat with several friends at once | [Group chats](#group-chats) |
 | Hide my address when I send | [Hiding your address](#hiding-your-address) · [Private mode (Tor)](#private-mode-tor) |
@@ -67,6 +68,7 @@ involved at all.
 | [Programs, versions and merging](#programs-versions-and-merging) | Several programs on one card, the questions, merging and splitting cards, launch URLs and what Play asks about |
 | [Not installed games](#not-installed-games) | The game's card beside its saves, the Not installed view, removing a game with or without its archive |
 | [Web metadata search](#web-metadata-search) | Where the search looks, how results are matched and applied, pictures, what is sent and how often, batch search |
+| [New versions](#new-versions) | *Keep me posted*: which pages are looked at and how often, **Check now**, what it cannot tell |
 | [P2P save transfer](#p2p-save-transfer) | Sending, receiving, settings, friends, group chats, speed, TLS, hiding your address, how it works, privacy |
 | [Save detection](#save-detection) | How candidate folders are scored |
 | [Save editor](#save-editor) | Editing the values inside a save, and the formats it understands |
@@ -88,7 +90,7 @@ Four groups. Each one lists what it covers; open it for the details.
 |---|---|
 | [Detection & tracking](#detection--tracking) | Spotting running games, finding their save folders, playtime, several exe-path versions per game |
 | [Backups & sync](#backups--sync) | Versioned backups, integrity checks, cloud providers, conflicts, restore, P2P transfer |
-| [Library](#library) | Cards and lists, search and tags, web metadata and pictures, the context menu |
+| [Library](#library) | Classic and wide cards and lists, search and tags, web metadata and pictures, the Add/Edit window (reviews, recommendations), new versions, the context menu |
 | [Experience](#experience) | The overlay, the save editor, pinned notes, hotkeys, language and theme, the tray |
 
 ### Detection & tracking
@@ -181,7 +183,8 @@ Four groups. Each one lists what it covers; open it for the details.
   *Your save folders* say what Save will do with each - copied, merged, kept - and
   the copy itself happens on Save, so Cancel leaves everything as it was; an
   unticked folder is never carried. Adding a version beside the current one seeds
-  its empty folder
+  its empty folder. Each version keeps its own save folder: the one you leave stays
+  listed, unticked, and is ticked again when you switch back to it
 
 - **Launch URL capture** — when a game is added, the URL its launcher used to start it is recorded with it
   (caught on its way to the launcher, or read from Steam's or Epic's log and manifests), so **Play** starts
@@ -300,16 +303,21 @@ Four groups. Each one lists what it covers; open it for the details.
 
 ### Library
 
-**In this group:** Card and list views · Paged lists · Smart tag merging · Web metadata search · More pictures · Languages · Per-game context menu · Not installed games · Programs, versions, splitting and merging · Play asks before the unusual
+**In this group:** Card and list views · Wide cards · Cover framing per view · Paged lists · Smart tag merging · Web metadata search · More pictures · Languages · Per-game context menu · Not installed games · Programs, versions, splitting and merging · Play asks before the unusual · The Add/Edit window · Reviews · Recommended games · New versions
 
 <details>
-<summary><strong>Show all 10 features</strong></summary>
+<summary><strong>Show all 16 features</strong></summary>
 
 - **Card and list views** with search (by title or developer), folder tree with
   colors, star ratings from reviews, and three-state filters (include /
   exclude) for tags, engine and languages, picked from one dropdown that
   shows how many chips each holds. Languages: include needs all of the ones
   chosen, exclude drops a game that has any, Unknown covers games listing none
+- **Wide cards** — pointing at the card view button offers, beside the classic card, a wide one for games whose
+  covers are wide (store headers, 16:9 art). The choice is kept, and picking it from the list view goes to the cards
+- **Cover framing per view** — the classic card, the wide card and the list's thumbnail crop the same picture to
+  different shapes, so each keeps its own framing: *Adjust cover focus* opens in the shape of the view you are in and
+  changes only that one
 - **Paged lists** — only the current page of cards/rows is built; on capable
   machines the page is filled in one go, on weaker ones in small chunks so the
   UI stays responsive
@@ -368,6 +376,20 @@ Four groups. Each one lists what it covers; open it for the details.
   Proton/Wine included, starts as always. A script, a shortcut, a program on a network share or a link
   no known launcher uses is shown first, once per game: nothing is ever refused, and what you set in
   Add/Edit yourself is never asked about. See [Launch URLs](#programs-versions-and-merging)
+- **The Add/Edit window** is split into tabs: **Overview** (a larger cover, developer and year beside it, the average
+  of the reviews in stars with a link to them, and the description in the room left), **Install & saves**,
+  **Reviews** and **Recommended**
+- **Reviews** — each review shows its stars; your own come first, with their private notes, the average sits on top
+  and the list goes by pages. **Add review** writes one in a single step (stars, text, notes); the pencil and the
+  bin on a review edit or delete it, and ⧉ copies its text. The tab is built when it is opened, one review at a time,
+  and a long review (Japanese ones from DLsite above all) is laid out once per width, so a page of them never holds
+  the window
+- **Recommended games** — ten games sharing the open game's tags, from the library and the Not installed ones. A tag
+  weighs what you actually spend on it (the share of your playing time and of the games you played that carry it),
+  games not played yet come first, and the ten are drawn by that weight, so not always the same; **Others** draws
+  more. A card opens a read-only overview of the game, and closing it returns to the cards as they were
+- **New versions** — tick *Keep me posted* and the game's store pages are looked at every 7–15 days for a version
+  newer than the card's; **Check now** looks right away. See [New versions](#new-versions)
 
 </details>
 
@@ -389,13 +411,20 @@ Four groups. Each one lists what it covers; open it for the details.
   menu are windows that never take the focus, typing goes through a keyboard
   hook that exists only while a text field is selected (the field gets a caret
   of its own, and a completer that completes inside the box), and a question the
-  overlay asks brings the pointer with it when the game has hidden its own
+  overlay asks brings the pointer with it when the game has hidden its own. A game
+  that switches the screen to a low resolution (800x600) still gets a legible overlay:
+  it follows the program's scale down only as far as its text stays readable (at
+  800x600, about a third of the screen's width), also when the resolution changes
+  while it is shown; once the game gives the screen back, the main window returns to
+  the size and place it had
 - **Save editor** — open a game's save and change the values in it, with the
   original kept aside first; reachable from the sidebar, the library's context
   menu, straight to the running game, or by dropping a save file on it. Kept
   copies have a restore panel of their own: each is tagged (before an edit, or
   the file as it stood just before a restore — a restore keeps the current
-  state first, so it can be undone from the same list)
+  state first, so it can be undone from the same list). RPG Maker switches,
+  variables and items show the names the game gives them, and entries the save
+  does not have yet can be added — see [Save editor](#save-editor)
 - **Pinned notes and images** — keep a text file, a map, or a piece of the
   screen on top of the game, drag it anywhere, edit the text in place; each
   game's pins come back when it starts. A bar down the right side of a pin
@@ -672,6 +701,12 @@ savesync/
 │   │   ├── xml_save.py            # Plain XML saves
 │   │   ├── protobuf_raw.py        # Schema-less Protocol Buffers (generic, no magic bytes)
 │   │   ├── struct_header.py       # Generic reader for a fixed, unlabelled binary header
+│   │   ├── nrbf.py                # .NET BinaryFormatter streams (many Unity games), edited in place
+│   │   ├── livemaker.py           # LiveMaker save.dat (the engine's VF archive)
+│   │   ├── hdsav.py               # .hdsav big-endian binary saves, laid out from the game's code
+│   │   ├── bakin_sgs.py           # RPG Developer Bakin save slots (.sgs)
+│   │   ├── rpgmaker_names.py      # The names an RPG Maker game gives its switches, variables and items
+│   │   ├── renpy_code.py          # What a Ren'Py game's own scripts say about its variables (read, never run)
 │   │   └── known_headers.py       # Known fixed-header layouts, one per game (data for struct_header.py)
 │   ├── save_editor/               # Save-file editor: orchestration + adapters
 │   │   ├── save_editor.py         # open_save, detection, backups of edits
@@ -707,6 +742,14 @@ savesync/
 │   │   ├── protobuf_format.py     # Schema-less Protocol Buffers, reached via "Open as…"
 │   │   ├── struct_header_format.py # Known fixed-header save, auto-detected by layout match
 │   │   ├── steamid_aes_format.py  # Steam saves keyed by the player's own SteamID64
+│   │   ├── nrbf_format.py         # .NET BinaryFormatter
+│   │   ├── salted_aes_json_format.py # JSON sealed as "Encrypted" + Base64 (AES + HMAC)
+│   │   ├── livemaker_format.py    # LiveMaker save.dat
+│   │   ├── hdsav_format.py        # .hdsav
+│   │   ├── bakin_format.py        # RPG Developer Bakin save slots
+│   │   ├── cc_vars_format.py      # cc-eng.exe variable tables (by file name only)
+│   │   ├── ai5_flags_format.py    # AI5WIN FLAG files
+│   │   ├── links.py               # Values a save keeps in more than one place (🔗)
 │   │   ├── recipe_format.py       # Generic unwrap recipes for unrecognised saves
 │   │   └── crypt/                 # Decryptors used only by the editor
 │   │       ├── unreal_crypt.py    # Unreal saves locked with the game's own key
@@ -716,6 +759,8 @@ savesync/
 │   │       ├── steamid_aes.py     # AES-256 keyed from a SteamID64 (generic reader)
 │   │       ├── steamid_aes_recipes.py # Per-game recipe table for the reader above
 │   │       ├── recipes.py         # XOR/LCG keystreams x decompression, tried and gated cheaply
+│   │       ├── salted_aes.py      # "Encrypted" + Base64(HMAC | IV | AES-CBC), and the keys known
+│   │       ├── rgss_archive.py    # The one entry needed out of an RPG Maker XP/VX/VX Ace archive
 │   │       ├── game_keys.py       # Remembered decrypt keys, per game
 │   │       └── unityfs.py         # Unity asset bundles, unpacked to find keys
 │   ├── manual_paths.py            # Hand-registered save folders, single or in bulk
@@ -740,6 +785,9 @@ savesync/
 │   ├── game_api.py                # Web metadata search orchestration
 │   ├── game_sources/              # Steam, VNDB, wikis, store/forum scrapers
 │   ├── enrichment.py              # Fills missing metadata on found titles
+│   ├── store_links.py             # Store links as kept, shown and opened (a DLsite page always in English)
+│   ├── update_watch.py            # New versions: the opt-in look at a game's pages
+│   ├── recommend.py               # The Recommended tab: games sharing tags, weighted by playing time
 │   ├── net.py                     # Shared HTTP session and retry policy - public addresses only
 │   ├── browser_check.py           # Anti-bot checks passed in your browser, on SaveSync's own profile
 │   ├── credentials.py             # Secure credential store (keyring + AES fallback)
@@ -778,6 +826,7 @@ savesync/
     ├── image_cache.py             # Cover download, conversion and disk cache
     ├── backup_labels.py           # Human-readable backup names and timestamps
     ├── game_search_runner.py      # Background web-search worker for the UI
+    ├── update_watch_runner.py     # New versions: the planned looks, Check now, the notice
     ├── splash_screen.py           # Startup splash
     ├── styles/                    # Theming
     │   ├── theme.py               # Dark/Light QSS theme manager
@@ -788,7 +837,8 @@ savesync/
     │                              # Save editor
     ├── widgets/                   # Game cards/rows, path rows, folder tree, file
     │                              # list, cover editor, hotkey editor, pickers,
-    │                              # busy overlay, pinned notes, screen capture
+    │                              # busy overlay, pinned notes, screen capture,
+    │                              # hover menus, recommended-game cards
     └── dialogs/                   # Add/edit game, auto-scan, restore, conflicts,
                                    # exe scan, manual paths, game search, cloud
                                    # verify, config import, P2P send/receive, credits
@@ -879,7 +929,8 @@ A never-synced game can also answer **"it's a different game"**: the cloud
 folder its title resolves to belongs to a same-titled game from another
 machine, so this one moves to its own folder (`Alpha~7f31c0`) with its backups, and
 the two stop sharing a destination. Not offered once the two sides have synced
-together — that already settles whose folder it is.
+together — that already settles whose folder it is. The conflicts panel offers it
+as the notification's menu does.
 
 A save that goes *backwards* without SaveSync doing it (a launcher's own cloud
 sync, another tool) is reported separately: it isn't a conflict, so the prompt
@@ -1091,7 +1142,8 @@ network share, another kind of code file (`.msi`, `.scr`…), or any other link 
 remembered for that game until its target changes; **Cancel** starts nothing. Nothing is refused: a
 genuine launch script or an unusual launcher works after one answer. A target you set or change in
 Add/Edit is yours and is never asked about. The answers stay on this PC: they are never exported,
-imported or synced, so a library file cannot arrive with its own approvals.
+imported or synced, so a library file cannot arrive with its own approvals. **Settings → Confirmed start
+targets** lists them: forget the selected ones, or reset them all, and each is asked about again at its next Play.
 
 </details>
 
@@ -1148,8 +1200,10 @@ none is stored in the library's folders or in a game's category, so nothing of t
 - The version comes from the program's path or, for backups that never recorded one, from the save folders they
   were taken from, which usually sit inside the release folder (`Title v1.05/Save`). A path written on another
   system is read with that system's separators.
-- **Click** opens Add/Edit on the card, web search included. **Save** writes that game's card and nothing else: the
-  game is not installed, no saves move, no backup folder is renamed.
+- **Click** opens Add/Edit on the card, web search included. What belongs to an install — the program, save
+  folders, ignored paths, detection, the manual path and automatic backup — is read only there, and the versions
+  can be looked at without being asked to copy saves. **Save** writes that game's card and nothing else: the game is
+  not installed, no saves move, no backup folder is renamed.
 - **Add to library** (where *Play* is) puts the game back under its own id — the id its backups are filed under, so
   they are its backups again at once — with the program this PC ran it from, and links the save folders its newest
   backup records. When that program is not there any more, Add/Edit opens to point it at the game's new place. At
@@ -1254,7 +1308,8 @@ page pasted. While a link is read, its button says **Waiting…**.
 
 - **What leaves this PC** is the cleaned title and its variants — plus a product code, and the folder's name when
   the title is generic. No account, no cookies, no login; age gates are not handled (DLsite is simply asked for its
-  English page). Every result page and picture is fetched, so those sites see the request; SearXNG queries go to
+  English page — and every DLsite link, typed, found or already on a card, is kept, shown and opened with
+  `?locale=en_US` at the end, any other locale replaced). Every result page and picture is fetched, so those sites see the request; SearXNG queries go to
   public instances.
 - **Identification**: the APIs are told it is SaveSync; web pages and pictures are requested with a common browser
   User-Agent.
@@ -1343,6 +1398,58 @@ A source that fails or is unreachable simply adds nothing (the log says why). On
 with the offer to try the next step —, the rate-limit notice above, *This result adds nothing new* when everything
 it found is already on the card; for a pasted link, whether the site blocked the request (with its HTTP code), could
 not be reached or had no game data; for pictures, how many of them could not be added.
+
+</details>
+
+---
+
+## New versions
+
+Tick **Keep me posted** in Add/Edit (beside the version, once the card shows one) and SaveSync looks, every 7 to 15
+days, at the pages the card links to for a version newer than the card's. A game that is not ticked is never looked
+at by itself; **Check now** beside the box looks right away.
+
+<details>
+<summary><strong>What is looked at, and when it is news</strong></summary>
+
+- **DLsite** (the product code in the store link or in the program's name) — the work's changelog, read in English:
+  each update's date, kinds and text, the lines about the price alone left out. A work with no changelog: the date
+  its files were last replaced (not the page's own date, which a sale or a new picture moves).
+- **itch.io** — the devlog's posts, whose titles carry the version.
+- **Steam** (the app id) — the developer's announcements whose title names a version.
+- **The forum thread** — its title. Forums sit behind an anti-bot check, and a look nobody asked for never opens the
+  browser to pass it: the thread is read only by **Check now**.
+- **Any other page** among the store links, whatever site it is — the version its title names. One behind an
+  anti-bot check is skipped by the planned looks, like the forum.
+
+A look is news when it names a version newer than the card's or, for a DLsite update that names none, when the
+update came after the last look. It shows on the card until it is read: **OK** marks it read, and a planned look
+never shows that announcement again; **Later** keeps it on the card. Looks run one at a time, one game at a time, on
+a random day within the span; a look that reached nothing at all is tried again a few hours later.
+
+</details>
+
+<details>
+<summary><strong>Check now</strong></summary>
+
+In Add/Edit it looks with the version and the links as they are in the window, saved or not; a card's menu has it
+too, for a game watched or not. Asked by hand, it tells **any** version newer than the card's — one already read,
+or posted before the last look, included — and it reads the forum's thread as well, passing its anti-bot check in
+the browser if you say yes.
+
+What it cannot tell: a DLsite update that names no version, only a date, with no earlier look to compare it with; a
+card with no version, which leaves nothing to compare; and a source it could not reach. The answer lists the sources
+it checked.
+
+</details>
+
+<details>
+<summary><strong>Between PCs, and on the network</strong></summary>
+
+- The tick, what was read and what is waiting follow the game to your other PCs; when the next look is due stays on
+  this PC (`update_checks.json` in the data folder), so planning a look is not a change of the library.
+- A look asks those pages and the stores' public endpoints for the work's product code or app id. No account, no
+  sign-in; the forum's thread only by hand.
 
 </details>
 
@@ -2420,6 +2527,11 @@ shares — they are one set of saves, and the panels (Add/Edit Game, and the sav
 
 Custom keywords can be added in **Settings → Save Folder Hints**.
 
+**Numbered saves in the install folder** (`Save04`, `Save05`… `.rvdata2`) are one set, grouped under their folder,
+and the ones already tracked are shown under it instead of being proposed again one by one. In Add/Edit a folder's
+save files sit under its heading, each still backed up by its own tick, and the heading's tick selects or clears
+them all; in the detection findings, ticking `Save05` also ticks `Save04` and `Save06`.
+
 **Write-time correlation** (optional, off by default) adds one more signal: a
 save-like file written at the same moment as a path already known for the
 running game is claimed for it too — which is how folders named after a game's
@@ -2435,16 +2547,23 @@ engine is read from the game's executable before they are judged:
 | Engine | Also treated as saves |
 |---|---|
 | Unity, Godot, Java, WebGL | `.dat`, `.bin` |
-| GameMaker | `.dat` |
+| GameMaker, Artemis | `.dat` |
+| FlyingShine (`cc-eng.exe`) | `.dat` — and its saves beside the program are taken by name: `play3rNNN.dat`, `sav3.dat`, `globa1.dat` / `globa2.dat`, `omak3.dat` / `omak4.dat`, and the player's settings, `system.dat` |
+| AI5WIN | nothing to except — its saves, `FLAG00`, `FLAG10`…, have no extension and are taken by name |
 | TADS | `.t3v` (classic MJR state files) |
 | RPG Maker, Unreal, Ren'Py, unknown | none — `.dat`/`.bin` stay engine data |
-| TyranoScript, Bakin, SRPG Studio, AliceSoft, Artemis, Wolf RPG | none — they save into extensions nothing skips |
+| TyranoScript, Bakin, SRPG Studio, AliceSoft, Wolf RPG | none — they save into extensions nothing skips |
 | NW.js, Electron | none — a wrapper says nothing about what the game inside saves into |
 
 The engines it knows are Ren'Py, RPG Maker (2000 through MZ), Unity, Unreal,
 Godot, GameMaker, TyranoScript, RPG Developer Bakin, SRPG Studio, AliceSoft
-System, Artemis, Wolf RPG Editor, TADS, Java and WebGL. NW.js and Electron
-are recognised too, but only after every one of those has been ruled out:
+System, Artemis, Wolf RPG Editor, AI5WIN, FlyingShine (`cc-eng.exe`), TADS,
+Java and WebGL. The saves AI5WIN and FlyingShine write beside the program
+under names of their own are taken by those names, for a game of that engine
+only — the same names anywhere else are left alone — and live tracking takes
+them by when they were written: both engines open, write and close a save in
+an instant, which a look at the files a game holds open, once a minute, all
+but never catches. NW.js and Electron are recognised too, but only after every one of those has been ruled out:
 they are a Chromium runtime with somebody's game inside, and RPG Maker MV,
 TyranoScript and HTML5/WebGL shells all ship as one — answering "NW.js" for
 those would be naming the box instead of what is in it.
@@ -2498,8 +2617,40 @@ tell, a **🔗** button appears beside the number.
   attributes (price, rarity) are never offered as a quantity.
 - It reads only the names and numbers the editor already shows and decides nothing: it names candidates, you pick.
   If a change doesn't stick, change both.
-- It needs **names** in the save — a record with an id or name beside its quantity. A save that holds only numbers
-  and ids (RPG Maker MV/MZ keeps no names) gives it nothing to match on, so no 🔗 appears there.
+- It needs **names** — in the save (a record with an id or name beside its quantity), or from the game: an RPG Maker
+  save keeps only numbers and ids, and its names come from the game's own database (see below).
+- A value that holds an object's id shows that object's name beside it and on hover, with the name the game gives
+  it; searching finds the value by either name.
+
+</details>
+
+<details>
+<summary><strong>Names from the game, and adding what the save does not have yet</strong></summary>
+
+A save stores values by number; what the numbers stand for lives in the game. Where the game keeps it readably,
+the editor shows it:
+
+- **RPG Maker MV, MZ, XP, VX, VX Ace** — switches, variables and the party's items, weapons and armors show the names
+  the game gives them (`System.json`, `Items.json`… for MV/MZ; `System.rxdata` / `.rvdata` / `.rvdata2` for the
+  others). A released XP/VX/VX Ace game packs its data into `Game.rgssad` / `.rgss2a` / `.rgss3a`: what is needed
+  is read out of it only if you accept, asked once per game; the rest of the archive is not read, and nothing on disk
+  is changed.
+- **RPG Maker 2000/2003** — switches, variables and items are named from the game's `RPG_RT.ldb`, Japanese and
+  English alike, and an item not carried yet can be added to the bag by name.
+- **Links from the game's code** (optional, RPG Maker MV/MZ) — *Show links from the game's code* reads the events
+  and the database (every map: a few seconds on a large game). The 🔗 of a variable or a switch then shows the item
+  an event gives when it reaches a value, or whose text shows it, and back; an item not carried yet can be added.
+  For Ren'Py the same comes from the game's `.rpy` scripts, read as text and never run: a table the game rebuilds
+  from another every time (`inv_dict` from `inventory`) is said to be one, since editing it changes nothing lasting.
+
+Adding, written only if the save reads back exactly:
+
+- **+** beside a value adds an entry to its table — names to numbers or flags, lists of names — in Ren'Py, RPG Maker,
+  SugarCube and JSON saves; RPG Maker items are picked by name.
+- **Set a switch or variable** (RPG Maker XP to MZ) gives a value to one the game never set, which so far had no row
+  in the save, picked by its name in the game. The 🔗 of a link to one offers it too.
+- **Add to an inventory** (Ren'Py) puts an item not carried yet into a list of `[item, count]` rows, as the game
+  does. A table that only counts them leads there.
 
 </details>
 
@@ -2516,11 +2667,11 @@ tell, a **🔗** button appears beside the number.
 | RPG Maker XP / VX / VX Ace (`.rxdata`, `.rvdata`, `.rvdata2`) | |
 | Unreal Engine (`.sav`, GVAS) — UE4 and UE5, including the 5.4 property tag | An Unreal save whose game encrypted it and does not keep the key plainly in its own files |
 | Ren'Py (`.save`) | |
-| RPG Maker 2000/2003 (`.lsd`) — switches, variables, steps | |
+| RPG Maker 2000/2003 (`.lsd`) — switches, variables, steps, the party's items and gold; names from the game's `RPG_RT.ldb` | |
 | Adobe Flash shared objects (`.sol`), AMF0 and AMF3 | |
 | QSP (Quest Soft Player) | |
 | Wolf RPG (`.sav`), including the LZ4-compressed variant some builds use | AliceSoft gallery lists — numbers with nothing naming what they unlock |
-| KiriKiri / KAG (`.ksd`) | RPG Developer Bakin (`.sgs`) — an object stream with nothing naming or typing it |
+| KiriKiri / KAG (`.ksd`) | RPG Developer Bakin's settings file (`.sgs` too) — the engine's, not a save |
 | TyranoScript / TyranoBuilder (`.sav`) | SRPG Studio — the engine encrypts its saves with a key kept in the game |
 | AliceSoft System 4 global data and numbered slots (`.asd`, `.sav`) | Artemis save slots and across-playthrough data — a tagged tree this cannot follow safely |
 | Artemis settings (`system.dat`) | |
@@ -2531,6 +2682,13 @@ tell, a **🔗** button appears beside the number.
 | `key = value` text (`.ini`, `.cfg`, `.conf`, `.properties`) | |
 | TADS record (`system.rec`) — whitespace tokens, NUL-padded | Classic MJR TADS 3 VM state (`.t3v`) — a snapshot, not a named value list |
 | SQLite (`.db`, `.sqlite`) — Room / Compose Desktop Java progress | |
+| .NET BinaryFormatter (many Unity games) — `.sav`, `.dat`, `.fun`, `.data` or no extension; every value named by the way to it | |
+| JSON sealed as `Encrypted` + Base64 (AES-256-CBC with an HMAC-SHA256) — when its key is one SaveSync knows | |
+| RPG Developer Bakin save slots (`.sgs`) — the game's global variables, numbers and text | |
+| LiveMaker (`save.dat`) — the game's variables by name, slot by slot, and what holds across slots | |
+| `.hdsav` — a big-endian binary save with no field names: every location's and character's variables, the player's names | |
+| cc-eng.exe variable tables — a slot's `play3rNNN.dat`, the extras' `omak3.dat` / `omak4.dat` (by these names only) | |
+| AI5WIN flags (`FLAG00`, `FLAG10`…) — `B[0]` to `B[4095]`, under the script the save was made in | |
 
 </details>
 
@@ -2599,8 +2757,9 @@ lies about it is still recognised.
 
 All four of those tables come from one description per format in
 `core/save_editor/registry.py`: which extensions point at a reader, how it
-recognises a file from its own bytes, which engines should try it first, and
-whether the engine's name is the better label for it. Adding a format is a
+recognises a file from its own bytes, which engines should try it first,
+whether the engine's name is the better label for it, and whether it may be
+tried on a file named otherwise. Adding a format is a
 module plus one `FormatSpec` — it used to mean editing three separate places
 in `save_editor.py`, where missing one made the format work for files named
 the way you tested and silently not for the rest. (Two tables stay out of the
@@ -2644,7 +2803,10 @@ This runs in two passes, and the second is what makes it general:
 
 The two readers that *search* for a key — unpacking a game's archives, or
 scanning its binaries — are left out of the second pass. They are worth
-minutes when something points at them, never on the off-chance.
+minutes when something points at them, never on the off-chance. Two more are
+left out for another reason: the AI5WIN and cc-eng.exe readers know a file by
+its name alone, since nothing in their bytes says what they are — tried on any
+file, they would take a look-alike for one of theirs.
 
 **The engine the library already knows beats guessing again.** The
 first-pass engine detection re-reads the install folder from scratch by
@@ -2700,9 +2862,14 @@ right-hand column of the table above, named rather than mangled.
 | [Naninovel](#naninovel) | A raw deflate stream with nothing announcing it |
 | [Unity PlayerPrefs](#unity-playerprefs) | A save with no file behind it: the Windows registry |
 | [Encrypted Unreal saves](#encrypted-unreal-saves) | Recognised by the folder they sit in, not by their contents |
-| [Bakin and SRPG Studio](#bakin-and-srpg-studio) | Named but not edited, and why |
+| [Bakin and SRPG Studio](#bakin-and-srpg-studio) | Bakin's global variables, edited in place; SRPG Studio named, and why |
 | [Wolf RPG](#wolf-rpg) | Unlocked, read, locked back; names from the game's database |
 | [Wolf RPG, the LZ4 variant](#wolf-rpg-the-lz4-variant) | A second lock some builds use; both its key and its write-time byte-swap are now closed-form formulas, search only as a fallback |
+| [.NET BinaryFormatter](#net-binaryformatter) | A stream that names its own fields, edited in place |
+| [Sealed JSON](#sealed-json) | Opened only when a known key verifies the file's MAC |
+| [LiveMaker](#livemaker) | The engine's own archive; one entry compressed again |
+| [.hdsav](#hdsav) | No field names: the layout follows the game's code |
+| [AI5WIN and cc-eng.exe](#ai5win-and-cc-engexe) | Memory dumps, recognised by their file names only |
 | [TADS](#tads) | Two layouts, one a NUL-padded line of tokens |
 | [Java](#java) | Bundled-JVM layouts; SQLite progress offered cell by cell |
 | [WebGL](#webgl) | HTML5 shells, and why the wrapper is not the name |
@@ -2913,8 +3080,14 @@ close enough.
 
 ##### Bakin and SRPG Studio
 
-Bakin and SRPG Studio saves are named but not edited. Bakin's is an
-object stream with nothing in it naming or typing the values. SRPG Studio
+A Bakin save slot (`.sgs`) opens with the game's global variables, by name —
+numbers and text — and that table is all that is rewritten when one changes.
+The rest of the slot (the events' own variables, keyed by the event, then the
+party, items and places, which carry no names) is kept byte for byte. The
+engine's settings file has the same extension and is named as such rather
+than opened.
+
+SRPG Studio saves are named but not edited. SRPG Studio
 encrypts its saves outright — every byte of one is as likely as every other,
 so nothing in the file can identify it, and the only thing that can is the
 game it sits in. That is what the engine detector is asked for, and when the
@@ -2970,6 +3143,62 @@ verifies against the file's own decrypted shape — none seen yet — SaveSync
 falls back to searching, shown with a progress bar and cancellable like an
 Easy Save 3 password hunt, and remembers the answer so a repeat search
 (same slot) is never needed either.
+
+##### .NET BinaryFormatter
+
+Many Unity games save with .NET's `BinaryFormatter`, whatever the file is
+called (`.sav`, `.dat`, `.fun`, `.data`, none). The stream describes its own
+classes — member names and types — so every value is named by the way to it:
+`player.Money`, `player.items.3`, `flags.metAnna` (a `<Money>k__BackingField`
+is its property's name), a `List<T>` as its items up to its count, a
+`Dictionary` by its keys. A value is changed by putting its new bytes where
+the old ones were; the rest of the stream stays exactly as it was. A string
+the same object uses in several places is not offered — changing it would
+change the others — and neither are dates, decimals and blobs.
+
+##### Sealed JSON
+
+Some Unity games seal a JSON save as the text `Encrypted` followed by the
+Base64 of an HMAC-SHA256, an IV and the AES-256-CBC ciphertext, with a key
+derived by PBKDF2 from a password and salt fixed in the game's code. A file
+is opened only when a key SaveSync knows verifies its MAC: a check that
+cannot pass by chance, so no other file is ever taken for one. Values the
+game keeps XOR-ed against memory scanners are shown and written as the
+numbers they are, and a save opened and left untouched is written back byte
+for byte.
+
+##### LiveMaker
+
+A LiveMaker `save.dat` is one of the engine's own archives: an entry per
+slot, one for what holds across slots, and the thumbnails. Each slot keeps
+the game's variables with their names — numbers, flags, text, small tables —
+and they are shown slot by slot. Only the entry edited is compressed again;
+the rest of the archive is copied as it was. Text the game cannot keep in
+Shift-JIS is refused, as are the engine's own working values and map-sized
+tables.
+
+##### .hdsav
+
+An `.hdsav` is a big-endian binary save with no field names at all, written
+field by field by the game's own code — and the layout here follows that
+code. What a player edits is in the game state: for every location and every
+character, its named variables (money, inventory, affection…), and the
+player's names and nicknames. The game writes over its save without
+shortening the file, so a save shorter than the one before it is followed by
+the old one's tail: the game stops reading at its end, and SaveSync leaves the
+tail out when it writes.
+
+##### AI5WIN and cc-eng.exe
+
+Two engines that write their state as it is in memory. AI5WIN's `FLAG00`,
+`FLAG10`… hold the game's 4,096 flags, `B[0]` to `B[4095]`, shown under the
+script the save was made in: its scripts address them by number only, so
+there is no name to show. cc-eng.exe keeps a slot's variables in
+`play3rNNN.dat` and the extras unlocked in `omak3.dat` / `omak4.dat`, as
+records of type, value and name. Both are recognised by those file names
+only — the same engines' other files are their own state, not the player's,
+and are left alone — and everything but the values is written back byte for
+byte.
 
 ##### TADS
 
@@ -3222,6 +3451,7 @@ Every setting that has a default, by name.
 | `theme` / `language` | `dark` / `en` | Appearance and tool language |
 | `p2p_username`, `p2p_max_per_game`, `p2p_retention_days`, `p2p_files_dir`, `p2p_port`, `p2p_upnp`, `p2p_friends_online`, `p2p_friends_autolock_minutes`, `p2p_proxy`, `p2p_proxy_host`, `p2p_proxy_port`, `p2p_proxy_local_dns` | see the P2P section | P2P display name, how many received saves to keep and for how long, the folder files sent by hand are downloaded into, the connection port and UPnP, whether friends are checked in the background, and the optional SOCKS5 proxy — described under *Settings* in [P2P save transfer](#p2p-save-transfer) |
 | `ui_scale_auto` / `ui_scale_factor` | true / 1.0 | Follow the screen's DPI, or pin a factor by hand |
+| `library_card_format` | `portrait` | The card view's format: `portrait` (the classic card) or `wide` — picked from the card view button's hover row |
 
 Everything else in `config.json` is remembered state rather than a
 setting — window geometry, which pins are open, the machine id, the
@@ -3321,6 +3551,11 @@ rest are reported so the decision stays with you.
 Run with `SAVESYNC_TRACE=1` to log every spawned child process and every
 top-level window shown, each with its call site — useful for hunting startup
 flashes or stray console windows. Off by default (zero overhead).
+
+A hard crash — an access violation in Qt or in Python itself, which ends the
+process before any log line can say where — leaves the Python stack of every
+thread in `logs/crash.log` (in SaveSync's data folder), with the time and the
+version of the run.
 
 <details>
 <summary><strong>The trace switches and the environment variables</strong></summary>

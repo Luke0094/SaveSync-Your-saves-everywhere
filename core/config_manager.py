@@ -193,6 +193,12 @@ _DEFAULTS: dict[str, Any] = {
     # hold them, are read as no answer, and rejecting them would drop the skips
     # stored beside them.
     "archive_choices": {},
+    # Start targets the player confirmed once (a .bat, a link, a network path...): {game_id: [target as typed]} - see
+    # core.launch_trust. Registered for the same reason as the keys above: unregistered, _load() dropped them and the
+    # "you will not be asked again" question came back at every start of SaveSync.
+    "launch_approved_targets": {},
+    # The anti-bot browser's privacy note (ui.browser_check_prompt.PRIVACY_NOTE_KEY): False once "Don't show again" is ticked.
+    "browser_check_privacy_note": True,
     "suppressed_ingame_notifs": {},    # {game_id: [...]}: in-game notification suppression
     "scan_auto_accept_games": {},      # {game_id: ...}: auto-accept the save scan at exit
     "last_cloud_config_hash": None,    # fingerprint of last imported cloud config
@@ -208,6 +214,7 @@ _DEFAULTS: dict[str, Any] = {
     "last_cloud_config_import": None,  # ISO datetime of last cloud config import
     "suppress_cloud_config_prompt": False,  # user chose "never ask" for cloud config
     "library_sort": "date_added",           # sort criterion for library page
+    "library_card_format": "portrait",      # card view: "portrait" (the classic card) or "wide" (for wide covers)
     "library_sort_direction": "",           # "asc"/"desc" — empty = use criterion's natural default
     "library_folders": [],                  # [{name: str, color: str, id, mtime, children}, ...] user-defined folders
     # {folder id: when it was deleted}: travels with the folders, so a deletion reaches the other PC too
@@ -230,6 +237,9 @@ _DEFAULTS: dict[str, Any] = {
 
 # Configuration validation rules
 _VALIDATION_RULES: dict[str, Callable] = {
+    "launch_approved_targets": lambda x: isinstance(x, dict) and all(
+        isinstance(k, str) and isinstance(v, list) and all(isinstance(p, str) for p in v) for k, v in x.items()),
+    "browser_check_privacy_note": lambda x: isinstance(x, bool),
     "max_local_backups": lambda x: isinstance(x, int) and 1 <= x <= 100,
     "backup_retention_days": lambda x: isinstance(x, int) and 1 <= x <= 365,
     "save_edit_copies": lambda x: isinstance(x, int) and 1 <= x <= 50,
@@ -339,6 +349,7 @@ _VALIDATION_RULES: dict[str, Callable] = {
     # added later must not reset every user's choice on upgrade — but the
     # direction is a closed set of three.
     "library_sort": lambda x: isinstance(x, str),
+    "library_card_format": lambda x: x in ("portrait", "wide"),
     "library_sort_direction": lambda x: x in ("", "asc", "desc"),
     "library_folders": lambda x: isinstance(x, list) and all(
         isinstance(f, dict) and isinstance(f.get("name", ""), str)

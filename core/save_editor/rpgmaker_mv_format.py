@@ -9,6 +9,7 @@ from .lzstring_json_format import LzStringJsonFormat
 
 
 class RpgMakerMvFormat(LzStringJsonFormat):
+    fixed_lists = True       # (JsonFormat.table_at: its lists are the engine's own structures)
     name = "RPG Maker MV"
     engine = "RPG Maker MV/MZ"
 

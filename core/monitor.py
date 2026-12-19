@@ -262,7 +262,7 @@ def _stem_ignored(stem: str, *stem_sets) -> bool:
         return True
     # Leading segments, longest first. A SPACE is not a separator here —
     # service executables don't use one, game titles do, and treating it as
-    # one made "System Shock 2.exe" a satellite of "system".
+    # one made "System Breakers 2.exe" a satellite of "system".
     marks = [i for i, ch in enumerate(stem) if ch in "._-"]
     for cut in reversed(marks):
         head, tail = stem[:cut], stem[cut + 1:]
@@ -2629,11 +2629,13 @@ class ProcessMonitor(QObject):
         """
         if not game_id:
             return 0.0
+        # The EARLIEST of the processes tracked for the game, not the first one registered: a launcher or splash screen
+        # (another program name) that joined the game's session started before the game's own process, and what it wrote
+        # at launch is this session's too.
         with self._data_lock:
-            for key, entry in self._tracked.items():
-                if entry is not None and entry.id == game_id:
-                    return key[1]
-        return 0.0
+            times = [key[1] for key, entry in self._tracked.items()
+                     if entry is not None and entry.id == game_id and key[1]]
+        return float(min(times)) if times else 0.0
 
     def session_start_time(self, game_id: str) -> float:
         """When the current session of *game_id* started (epoch seconds), or 0 if it has none.

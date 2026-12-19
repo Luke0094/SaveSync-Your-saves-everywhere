@@ -296,9 +296,14 @@ class P2pFriendsPanel(GroupPagesMixin, QFrame, ThemedMixin):
         host.installEventFilter(self)
         anchor.installEventFilter(self)
         self._window.installEventFilter(self)
-        QApplication.instance().installEventFilter(self)     # (only to see the person use it)
+        # The person using the panel is seen on the panel's own widgets (_watch_use), not with a filter on the
+        # whole program: that one ran every event of the program through Python while the panel was open - those
+        # of widgets being deleted and of the program closing included, a known way to crash it.
+        self._watch_pending = False
+        self._svc_pending = False       # a service change waiting to be shown (_on_svc_changed)
+        self._watch_use()
         QGuiApplication.instance().applicationStateChanged.connect(self._sync_attention)
-        self._svc.changed.connect(self._refresh)
+        self._svc.changed.connect(self._on_svc_changed)
         self._svc.lock_changed.connect(self._on_lock_changed)
         # Open and left alone, this must not keep the list from locking itself: it holds
         # the network, and the lock timer runs from the last time it was touched.
@@ -412,12 +417,54 @@ class P2pFriendsPanel(GroupPagesMixin, QFrame, ThemedMixin):
             if self._previews or self._videos:
                 self._later(0, self._refit_media)
 
+    def _watch_use(self):
+        """A filter on every widget of the panel, to see the person use it (a press, a key, the wheel). Run again
+        when widgets are added (a list written out again, a page built): installing it twice on one widget keeps
+        one."""
+        self._watch_pending = False
+        if self._closing:
+            return
+        for widget in self.findChildren(QWidget):
+            widget.installEventFilter(self)
+
+    def _watch_new_widgets(self):
+        if not self._watch_pending and not self._closing:
+            self._watch_pending = True
+            self._later(0, self._watch_use)
+
+    def event(self, event):
+        etype = event.type()
+        if etype in _INPUT_EVENTS:
+            self._svc.touch()           # (on the panel itself, between its widgets)
+        elif etype == QEvent.Type.ChildPolished:
+            self._watch_new_widgets()
+        return super().event(event)
+
+    def _on_svc_changed(self):
+        """The service changed: shown at the next turn of the event loop, once for a burst, and not under a menu or
+        dialog of the panel's (the list written out again there deleted the row whose menu was open). Never in the
+        middle of a row's own click either - opening a friend marks them read, which changes the service."""
+        if self._svc_pending or self._closing:
+            return
+        self._svc_pending = True
+        self._later(0, self._show_svc_change)
+
+    def _show_svc_change(self):
+        if self._modal_depth:
+            self._later(250, self._show_svc_change)     # (still pending: shown once the dialog or menu is over)
+            return
+        self._svc_pending = False
+        self._refresh()
+
     def eventFilter(self, obj, event):
         etype = event.type()
         if etype in _INPUT_EVENTS:
-            # (the application's filter: every press, key and wheel turn of the program)
+            # (a widget of the panel's: see _watch_use - the host and the window are watched for other events)
             if isinstance(obj, QWidget) and (obj is self or self.isAncestorOf(obj)):
                 self._svc.touch()
+        elif etype == QEvent.Type.ChildPolished:
+            if obj is not self._host and obj is not self._window and obj is not self._anchor:
+                self._watch_new_widgets()
         elif etype == QEvent.Type.Resize and obj in (self._host, self._anchor):
             self._place()
         elif etype in _WINDOW_EVENTS and obj is self._window:
@@ -2304,7 +2351,7 @@ class P2pFriendsPanel(GroupPagesMixin, QFrame, ThemedMixin):
             self._tick.stop()
             self._copy_timer.stop()
             self._close_videos()
-            for sig, slot in ((self._svc.changed, self._refresh),
+            for sig, slot in ((self._svc.changed, self._on_svc_changed),
                               (self._svc.lock_changed, self._on_lock_changed),
                               (QGuiApplication.instance().applicationStateChanged,
                                self._sync_attention)):
@@ -2313,7 +2360,6 @@ class P2pFriendsPanel(GroupPagesMixin, QFrame, ThemedMixin):
                 except (RuntimeError, TypeError):
                     pass
             self._window.removeEventFilter(self)
-            QApplication.instance().removeEventFilter(self)
             self._attending = False
             self._attending_group = False
             self._svc.set_viewing(None)

@@ -101,7 +101,8 @@ def apply_game_info(entry, info, fetch_cover: bool = True) -> list:
 
     _fill("description", (info.description or "").strip())
     _fill("developer", (info.developer or "").strip())
-    _fill("store_url", (info.store_url or "").strip())
+    from core.store_links import dlsite_english
+    _fill("store_url", dlsite_english(info.store_url))      # (a DLsite page kept as its English one)
     _fill("info_source", (info.source or "").strip())
 
     year = _year_of(getattr(info, "release_date", ""))

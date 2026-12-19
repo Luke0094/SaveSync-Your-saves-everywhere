@@ -246,6 +246,9 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
     # above: the archive scheduler works on its own thread and the
     # notification has to be raised on the GUI one.
     archive_backup_done = Signal(str, str)  # archive game_id, name
+    # The saves already at a new version's folders were compared with the ones about to be carried there, off
+    # the GUI thread (_carry_rebased_save_data): game_id, new exe, {old path: new path} that really differ.
+    carry_compared = Signal(str, str, object)
 
     def __init__(self):
         super().__init__()
@@ -483,6 +486,7 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
         _bm.restore_blocked.connect(self._on_restore_blocked,
                                     Qt.ConnectionType.QueuedConnection)
         self.launcher_exe_resolved.connect(self._on_launcher_exe_resolved)
+        self.carry_compared.connect(self._on_carry_compared)
         # backup_id SaveSync itself last restored, per game — landing on that
         # state is the intended outcome, not something to warn about.
         self._last_restored: dict[str, str] = {}
@@ -780,6 +784,8 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
         self._library_page.launch_requested.connect(self._launch_game)
         self._library_page.review_provisional_requested.connect(self._show_provisional_paths_manager)
         self._library_page.review_details_requested.connect(self._review_unsynced_details)
+        self._library_page.update_news_requested.connect(self._show_update_news)
+        self._library_page.update_check_requested.connect(self._check_update_now)
         self._library_page.archived_edit_requested.connect(self._edit_archived_game)
         self._library_page.archived_add_requested.connect(self._add_archived_game)
         self._library_page.archived_delete_requested.connect(self._delete_archived_game)
@@ -866,6 +872,17 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
         self._archive_timer.timeout.connect(self._on_archive_tick)
         self._archive_timer.start()
 
+        # New versions of the games the player asked to be kept posted on (core.update_watch): one look at a
+        # time, each game every 7 to 15 days. The tick only asks "is one due?".
+        from ui.update_watch_runner import UpdateWatchRunner, TICK_MS, FIRST_TICK_MS
+        self._update_watch = UpdateWatchRunner(self)
+        self._update_watch.finished.connect(self._on_update_watch_finished)
+        self._update_watch_timer = QTimer(self)
+        self._update_watch_timer.setInterval(TICK_MS)
+        self._update_watch_timer.timeout.connect(self._on_update_watch_tick)
+        self._update_watch_timer.start()
+        QTimer.singleShot(FIRST_TICK_MS, self._on_update_watch_tick)
+
         self._ui_scale_reapply_timer = QTimer(self)
         self._ui_scale_reapply_timer.setSingleShot(True)
         self._ui_scale_reapply_timer.setInterval(200)
@@ -919,14 +936,98 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
         if abs(cur - base) < 0.02:
             return
         if not self.isMaximized():
-            logger.info(f"Main window size follows the scale {base:.2f} -> {cur:.2f}")
-            scale_window_geometry(self, base, cur)
+            if cur < base and getattr(self, "_geometry_before_shrink", None) is None:
+                # A display mode smaller than the window (a game switching to 800x600) clamps it to that screen on
+                # the way down, and scaling back up by the ratio only grows the clamped size: the window came back
+                # far smaller than it was. The last size it held at rest is what it gets back instead.
+                stable = getattr(self, "_stable_geometry", None)
+                if stable is not None and abs(stable[1] - base) < 0.02:
+                    self._geometry_before_shrink = stable
+            before = getattr(self, "_geometry_before_shrink", None)
+            if cur > base and before is not None and cur >= before[1] - 0.02:
+                self._geometry_before_shrink = None
+                logger.info(f"Main window back to the size it had before the screen shrank ({before[1]:.2f})")
+                self._give_back_geometry(before[0])
+                if abs(cur - before[1]) >= 0.02:
+                    scale_window_geometry(self, before[1], cur)
+            else:
+                logger.info(f"Main window size follows the scale {base:.2f} -> {cur:.2f}")
+                scale_window_geometry(self, base, cur)
         self._geometry_scale = cur
+
+    def _give_back_geometry(self, rect) -> None:
+        """Put the window back as *rect* says (its frame's top-left corner and its inner size, before a smaller
+        display mode), kept on the screen."""
+        try:
+            screen = self.screen() or QApplication.primaryScreen()
+            ag = screen.availableGeometry() if screen is not None else None
+            w, h = rect.width(), rect.height()
+            if ag is not None:
+                w = min(w, max(640, int(ag.width() * 0.96)))
+                h = min(h, max(480, int(ag.height() * 0.96)))
+            self.resize(w, h)
+            self.move(rect.topLeft())
+            if ag is not None and not ag.contains(self.frameGeometry()):
+                self.move(ag.left() + max(0, (ag.width() - self.frameGeometry().width()) // 2),
+                          ag.top() + max(0, (ag.height() - self.frameGeometry().height()) // 2))
+        except RuntimeError:
+            pass
+
+    # The size the window last held at rest - no monitor change under way, a second after the last move or resize
+    # - and the scale it belonged to: what fit_geometry_to_scale gives back after a display mode shrank it.
+    def _note_geometry(self) -> None:
+        timer = getattr(self, "_stable_geometry_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(1000)
+            timer.timeout.connect(self._record_stable_geometry)
+            self._stable_geometry_timer = timer
+        timer.start()
+
+    def _screen_unsettled(self) -> bool:
+        import time as _time
+        reapply = getattr(self, "_ui_scale_reapply_timer", None)
+        return ((reapply is not None and reapply.isActive())
+                or _time.monotonic() < getattr(self, "_screen_settle_until", 0.0))
+
+    def _record_stable_geometry(self) -> None:
+        try:
+            if (not self.isVisible() or self.isMaximized() or self.isMinimized() or self.isFullScreen()
+                    or self._screen_unsettled()):
+                return
+            from PySide6.QtCore import QRect
+            scale = float(getattr(self, "_geometry_scale", 0.0) or 0.0)
+            if scale > 0:
+                # (where the frame is - what move() takes - and how big the inside is - what resize() takes)
+                self._stable_geometry = (QRect(self.frameGeometry().topLeft(), self.geometry().size()), scale)
+        except RuntimeError:
+            pass
+
+    def _screen_settling(self) -> None:
+        """A monitor signal: whatever the window's size does for the next seconds is the screen's doing, not the
+        user's - it is not taken as the size to give back."""
+        import time as _time
+        self._screen_settle_until = _time.monotonic() + 4.0
+        timer = getattr(self, "_stable_geometry_timer", None)
+        if timer is not None:
+            timer.stop()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._note_geometry()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self._note_geometry()
 
     def showEvent(self, event):
         super().showEvent(event)
         if hasattr(self, "_wired_screen_ids"):          # the start-up wiring has run
             self._wire_host_window()
+            # (out of the tray or back from minimised, maybe on another screen than it went away from: the taskbar
+            # button is made again now, and asks for the icon - see _reassert_window_icon)
+            QTimer.singleShot(0, self._reassert_window_icon)
         # (every show: out of the tray, back from minimised. The first one, right after start-up,
         # is too soon after the start-up's own look for a request to be answered)
         from ui import data_guard
@@ -1711,6 +1812,7 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
 
     def _on_screen_dpi_changed(self, _value=None):
         logger.info("DPI change detected via Qt screen signals")
+        self._screen_settling()
         self._ui_scale_reapply_timer.start()
         self._schedule_panels_on_screen()
 
@@ -1763,13 +1865,44 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
         self._on_host_screen_changed(screen)
 
     def _on_host_screen_changed(self, _screen=None):
-        logger.info(f"Screen changed signal received, triggering DPI reapply")
+        logger.info("Screen changed signal received, triggering DPI reapply")
+        self._screen_settling()
         self._ui_scale_reapply_timer.start()
         self._schedule_panels_on_screen(follow=True)
+        # The taskbar is rebuilt on a monitor change: tell it the icon again once the window answers (see
+        # _reassert_window_icon), and once more later for a taskbar slower to settle than the window.
+        QTimer.singleShot(1200, self._reassert_icon_after_screen)
+        QTimer.singleShot(6000, self._reassert_window_icon)
         # Windows can also shrink the window while monitors are settling
         # (a low-res TV plugged in and out). The saved size is still the
         # user's; re-apply it once the new screen is stable.
         QTimer.singleShot(600, self._refresh_window_geometry_after_screen)
+
+    def _reassert_icon_after_screen(self):
+        if self._ui_scale_reapply_timer.isActive():         # (the scale re-apply still to run: after it)
+            QTimer.singleShot(500, self._reassert_icon_after_screen)
+            return
+        self._reassert_window_icon()
+
+    def _reassert_window_icon(self):
+        """Give Windows the window's and the tray's icon again. On a monitor change Explorer moves and rebuilds the
+        taskbar's buttons and asks each window for its icon - while this one is busy re-applying its scale (two or
+        three seconds in the logs) - and a button built while the window did not answer kept a blank icon: nothing
+        sent it again. Setting it anew sends it again (WM_SETICON), made at the new screen's icon sizes."""
+        try:
+            icon = self.windowIcon()
+            if icon.isNull():
+                icon = QApplication.instance().windowIcon()
+            if icon.isNull():
+                return
+            self.setWindowIcon(icon)
+            tray = getattr(self, "_tray", None)
+            if tray is not None:
+                tray.setIcon(icon)
+        except RuntimeError:
+            pass                    # (the window is going away)
+        except Exception:
+            logger.debug("could not set the window icon again", exc_info=True)
 
     def _refresh_window_geometry_after_screen(self):
         """Re-apply the saved window size after a monitor change.
@@ -3386,7 +3519,10 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
             # (_handle_conflict_choice pops it once something is decided).
             entry = get_library().get_by_exe(context)
             if entry:
-                self._open_conflict_dialog(entry)
+                # On the next turn of the event loop, as the other overlay actions that open a window: opened from
+                # inside this signal, the modal window ran before the notification had gone, and the card stayed on
+                # screen over the dimmed backdrop the whole time.
+                QTimer.singleShot(0, lambda e=entry: self._open_conflict_dialog(e, user_initiated=True))
         elif action in ("conflict_keep_local", "conflict_keep_cloud",
                         "conflict_keep_both"):
             # One-click resolutions from that notification's dropdown: same
@@ -7000,7 +7136,8 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
         if any(g.id == game_id for g in get_monitor().currently_playing()):
             self._check_cloud_on_launch(game_id)
 
-    def _rebase_save_paths_to_new_exe(self, entry, new_exe_path: str, old_exe: str = "") -> dict:
+    def _rebase_save_paths_to_new_exe(self, entry, new_exe_path: str, old_exe: str = "",
+                                      keep_old: bool = False) -> dict:
         """Rebase any save path kept alongside *old_exe* (default:
         entry.exe_path — pass it explicitly when the primary has already
         been swapped to *new_exe_path* by the time this runs) onto the same
@@ -7032,18 +7169,35 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
                 rebased.append(p)
                 continue
             new_p, chain = hit
-            entry.record_path_chain(new_p, chain)
-            rebased.append(new_p)
             if new_p != p:
+                # (only for a path that moves: at a shared parent the "rebase" of a path is itself, and recording
+                # a chain for it there wrote a wrong one)
+                entry.record_path_chain(new_p, chain)
                 changed = True
+            rebased.append(new_p)
         if not changed:
             return {}
         full_map = dict(zip(entry.save_paths, rebased))
-        entry.excluded_save_paths = [
-            full_map.get(p, p) for p in (entry.excluded_save_paths or [])
-        ]
-        entry.save_paths = rebased
-        return {p: n for p, n in full_map.items() if p != n}
+        old_excluded = list(entry.excluded_save_paths or [])
+        moved = {p: n for p, n in full_map.items() if p != n}
+        if keep_old:
+            # *keep_old* ("Add to this game": another VERSION): the folder of the version played so far stays on
+            # the list, left out of the backups (excluded), and the new version's folder joins it - each version
+            # keeps its own save folder instead of the first one being replaced by the second.
+            paths = list(entry.save_paths) + [moved[p] for p in entry.save_paths if p in moved]
+            excluded = list(old_excluded) + [src for src in moved if src not in old_excluded]
+            for src, dst in moved.items():
+                if src in old_excluded:
+                    excluded.append(dst)                         # (left out before: still left out)
+                else:
+                    excluded = [x for x in excluded if x != dst]  # (the version in use now: backed up)
+        else:
+            paths = rebased
+            excluded = [full_map.get(p, p) for p in old_excluded]
+        # (two paths rebased onto the same folder - both versions' folders listed - are one path, not two)
+        entry.save_paths = list(dict.fromkeys(paths))
+        entry.excluded_save_paths = [p for p in dict.fromkeys(excluded) if p in entry.save_paths]
+        return moved
 
     def _copy_save_into_empty_target(self, old_path: Path, new_path: Path, force: bool = False):
         """Carry the actual save DATA from *old_path* to *new_path* — a
@@ -7069,19 +7223,49 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
         _apply_path_overwrite uses, so the two paths that can raise it
         read as one consistent question to the player, not two."""
         from core.library import path_has_content
-        conflicts: dict = {}
+        occupied: dict = {}
         for old_p, new_p in moved.items():
             old_path, new_path = Path(old_p), Path(new_p)
             if not old_path.exists():
                 continue
             if path_has_content(new_path):
-                conflicts[old_p] = new_p
+                occupied[old_p] = new_p
                 continue
             self._copy_save_into_empty_target(old_path, new_path)
-        if conflicts and self._overlay:
-            self._pending_carry_conflict[(entry.id, new_exe_path)] = conflicts
-            self._overlay.show_overwrite_saves_conflict(
-                entry.name, entry.id, new_exe_path, is_data_copy=True)
+        if not occupied:
+            return
+        # A folder that already has something is asked about only when it is really missing some of the saves
+        # being carried, or holds other ones under their names: compared by content (save_data_covered), as the
+        # Add/Edit dialog does. A copy made by hand - the very same saves - has nothing to carry, and was asked
+        # about all the same. Every file of both is read and hashed: that is done off the GUI thread.
+        gid = entry.id
+
+        def _compare():
+            from core.library import save_data_covered
+            differing = {}
+            for old_p, new_p in occupied.items():
+                try:
+                    if not save_data_covered(Path(old_p), Path(new_p)):
+                        differing[old_p] = new_p
+                except Exception:
+                    differing[old_p] = new_p        # (cannot tell: ask)
+            try:
+                self.carry_compared.emit(gid, new_exe_path, differing)
+            except RuntimeError:
+                pass                                # (the window is gone)
+        threading.Thread(target=_compare, name="carry-compare-saves", daemon=True).start()
+
+    def _on_carry_compared(self, game_id: str, new_exe_path: str, differing) -> None:
+        """The comparison of _carry_rebased_save_data is done: ask about the folders that really differ."""
+        if not differing:
+            logger.info(f"Version carry: the new folders of {game_id} already hold the same saves - nothing to copy")
+            return
+        entry = get_library().get_by_id(game_id)
+        if entry is None or not self._overlay:
+            return
+        self._pending_carry_conflict[(game_id, new_exe_path)] = dict(differing)
+        self._overlay.show_overwrite_saves_conflict(
+            entry.name, game_id, new_exe_path, is_data_copy=True)
 
     def _apply_path_add_version(self, entry, new_exe_path: str):
         """"Add to this game" — the version is registered HERE, by the answer: the
@@ -7101,7 +7285,7 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
         entry = get_library().get_by_id(entry.id) or entry
         entry.record_exe_version(new_exe_path)
         get_library().update_game(entry)
-        moved = self._rebase_save_paths_to_new_exe(entry, new_exe_path)
+        moved = self._rebase_save_paths_to_new_exe(entry, new_exe_path, keep_old=True)
         if moved:
             get_library().update_game(entry)
             self._carry_rebased_save_data(entry, new_exe_path, moved)
@@ -7149,11 +7333,14 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
         old_exe = entry.exe_path
         entry.exe_path = new_exe_path
         entry.record_exe_hints(new_exe_path)
-        from core.library import rebase_targets_have_existing_saves
+        from core.library import rebase_targets_covered, rebase_targets_have_existing_saves
         with self._bg_scan_lock:
             pending = list(self._pending_auto_scans.get(entry.id, []))
         check_paths = list(dict.fromkeys(list(entry.save_paths or []) + pending))
-        if old_exe and rebase_targets_have_existing_saves(old_exe, new_exe_path, check_paths):
+        # (a new location that already holds every save of the old one - a copy made by hand - is no second
+        # save history: tracked without asking, as in the Add/Edit dialog)
+        if (old_exe and rebase_targets_have_existing_saves(old_exe, new_exe_path, check_paths)
+                and not rebase_targets_covered(old_exe, new_exe_path, check_paths)):
             get_library().update_game(entry)   # primary swap persists regardless of the answer
             self._pending_overwrite_conflict[(entry.id, new_exe_path)] = old_exe
             if self._overlay:
@@ -9048,6 +9235,51 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
                     logger.debug("Backup: MainWindow destroyed before notification")
 
         threading.Thread(target=_do_backup, daemon=True).start()
+
+    # ── New versions (core.update_watch, ui.update_watch_runner) ─────────────
+
+    def _on_update_watch_tick(self):
+        from ui.update_watch_runner import due_entry
+        if self._update_watch.busy():
+            return
+        entry = due_entry()
+        if entry is not None:
+            self._update_watch.start(entry)
+
+    def _on_update_watch_finished(self, game_id: str, result, manual: bool):
+        from core.update_watch import pending_news
+        from ui.update_watch_runner import record_result, show_nothing_new
+        entry = record_result(game_id, result or {})
+        self._library_page.refresh_game_status(game_id)
+        if not manual or entry is None:
+            return
+        if pending_news(entry) is not None:
+            self._show_update_news(game_id)
+        elif isinstance((result or {}).get("found"), dict):
+            # Asked by hand, a newer version is told even when it was read before or the game is not watched
+            # (core.update_watch.check, manual): as it is, with nothing to mark read.
+            from core.update_watch import card_version
+            from ui.update_watch_runner import show_found
+            show_found(self, entry.name, card_version(entry), result["found"])
+        elif show_nothing_new(self, entry, result or {}):
+            self._update_watch.start(entry, manual=True, browser=True)
+
+    def _show_update_news(self, game_id: str):
+        """The card's "New version available": what was found; OK marks it read."""
+        from ui.update_watch_runner import show_news
+        entry = get_library().get_by_id(game_id)
+        if entry is not None:
+            show_news(self, entry)
+        self._library_page.refresh_game_status(game_id)
+
+    def _check_update_now(self, game_id: str):
+        """The card's "Check for a new version now": every page of the game, the forum too."""
+        entry = get_library().get_by_id(game_id)
+        if entry is None:
+            return
+        if not self._update_watch.start(entry, manual=True):
+            from ui.modal_helpers import information_window_modal
+            information_window_modal(self, t("update_watch.title", name=entry.name), t("update_watch.busy"))
 
     def _review_unsynced_details(self, game_id: str):
         """The card's "values not in sync": the other PC has different values for this game (core.config_sync). The

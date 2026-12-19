@@ -475,8 +475,8 @@ def _component_tokens(name: str) -> Set[str]:
 # Token-level evidence is ALLOWLIST-based. The old approach used the full
 # excluded-stems set minus a handful of "too generic" words — but any stem
 # that happens to be an English word blocks legitimate games whose folder
-# merely CONTAINS it: "SteamWorld Dig"→"steam", "Brave Little Toaster"→
-# "brave", "Discord Times"→"discord", "System Shock"→"system"… A subtractive
+# merely CONTAINS it: "Steamheart Saga"→"steam", "Brave Knight Tales"→
+# "brave", "Discord Hearts"→"discord", "System Breakers"→"system"… A subtractive
 # list can never keep up with that. Only DISTINCTIVE, non-dictionary
 # vendor/product names may fire on a word-fragment of a folder name; every
 # word-like stem (steam, brave, origin, discord, teams, slack, acrobat, …)
@@ -888,7 +888,9 @@ def _learn_save_patterns(game_id: str, save_paths: List[str]):
             continue
             
         try:
-            for file_path in path.rglob("*"):
+            # A save path can be one file (saves beside the game's program): rglob on a file yields nothing, and such a
+            # game learned no pattern at all.
+            for file_path in ([path] if path.is_file() else path.rglob("*")):
                 if file_path.is_file():
                     if not _is_ignored_file(file_path):
                         try:
@@ -1659,10 +1661,10 @@ _IDENTITY_STOPWORDS = frozenset({
     "das", "les", "des", "del", "una", "uno",
 })
 _IDENTITY_WORD_RE = re.compile(r"[^\W_]+")
-# A word this long names the game on its own ("Yoltina", "Yorutina", "RJ01610188"); a shorter one ("Holy", "Girl")
+# A word this long names the game on its own ("Lumora", "Rumora", "RJ00000000"); a shorter one ("Moon", "Girl")
 # only together with another word of the name.
 _IDENTITY_SINGLE_MIN = 5
-# Consecutive words of the name written together in one folder name ("HolyAvatar", "thebigstep-1234": a Ren'Py
+# Consecutive words of the name written together in one folder name ("MoonWing", "bluemoonvale-1234": a Ren'Py
 # save_directory) - at least this long.
 _IDENTITY_COMPOUND_MIN = 6
 
@@ -1673,7 +1675,7 @@ def _identity_words(text: str) -> list:
 
 
 def _path_component_words(component: str) -> set:
-    """A folder or file name as words: split at every separator, and CamelCase split as well ("YoltinaSaves")."""
+    """A folder or file name as words: split at every separator, and CamelCase split as well ("LumoraSaves")."""
     from core.constants import CAMEL_SPLIT_RE
     out: set = set()
     for w in _IDENTITY_WORD_RE.findall(component or ""):
@@ -1688,7 +1690,7 @@ class _GameIdentity:
 
     *sequences* are the ways the game is written: the library name, the install folder, the exe stem. A path names
     the game when one of its words IS a distinctive word of one (five letters or more, or the only word it has -
-    "Celeste", "Hades"), when two different words of the name are words of the path ("Holy" + "Avatar"), or when
+    "Lumora", "Vexil"), when two different words of the name are words of the path ("Moon" + "Wing"), or when
     consecutive words of the name are written together inside one folder name. A word in a script with no
     separators (Japanese, Chinese) may stand anywhere inside a folder name, as before. Articles, conjunctions and
     the words that say nothing about which game it is (*is_generic*) never count.

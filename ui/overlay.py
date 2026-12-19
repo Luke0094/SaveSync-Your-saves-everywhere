@@ -14,7 +14,7 @@ import re
 import time
 from pathlib import Path
 from PySide6.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve, Signal, Slot, QPoint, QObject, QEvent
-from PySide6.QtGui import QPainter, QColor, QBrush, QPen, QCursor
+from PySide6.QtGui import QPainter, QColor, QBrush, QPen, QCursor, QFont
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QFrame, QApplication,
                                QStyle, QStyleOptionButton, QStylePainter)
 
@@ -148,6 +148,78 @@ class _PaintAsHovered(QObject):
             painter.drawControl(QStyle.ControlElement.CE_PushButton, opt)
             return True
         return False
+
+
+class _FitMessageLabel(QLabel):
+    """The overlay's message: never shorter than the two lines it was sized for, grown to show a longer text whole
+    (up to a cap). It used to be a fixed height, and a prompt with a long explanation (the "doesn't match any backup"
+    one, say) was cut at the top and the bottom - the text is centred."""
+
+    def __init__(self, min_h: int, max_h: int, fallback_width, parent=None):
+        """*min_h*, *max_h*: at 100% - brought to the scale of the moment at every fit, so a scale change (a game
+        switching the display's resolution) never leaves the bounds of the one the card was built at."""
+        super().__init__(parent)
+        self._min_base = min_h
+        self._max_base = max_h
+        self._fallback_width = fallback_width       # () -> int, before the label has a width of its own
+        self._fitting = False
+        self.setFixedHeight(scaled(min_h, self))
+
+    @property
+    def _min_h(self) -> int:
+        return scaled(self._min_base, self)
+
+    @property
+    def _max_h(self) -> int:
+        return scaled(self._max_base, self)
+
+    def setText(self, text):
+        super().setText(text)
+        self._fit()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.size().width() != event.oldSize().width():     # (the carousel arrows came or went)
+            self._fit()
+
+    def _fit(self):
+        if self._fitting:
+            return
+        self._fitting = True
+        try:
+            self.ensurePolished()
+            w = self.width()
+            if w < 80:
+                try:
+                    w = int(self._fallback_width())
+                except Exception:
+                    w = 0
+            need = 0
+            if w > 0 and self.text():
+                # (QLabel's height-for-width answers within the height it is held to: measured unheld)
+                held_min, held_max = self.minimumHeight(), self.maximumHeight()
+                self.setMinimumHeight(0)
+                self.setMaximumHeight(16777215)
+                need = self.heightForWidth(w)
+                self.setMinimumHeight(held_min)
+                self.setMaximumHeight(held_max)
+            h = max(self._min_h, min(need, self._max_h))
+            if h == self.height() and self.minimumHeight() == h:
+                return
+            self.setFixedHeight(h)
+            win = self.window()
+            if win is not None and win.isVisible():
+                anchor = win.pos()
+                # The top edge stays where it is (the default place or where the player dragged it): it grows downward.
+                def _settle(w=win, a=anchor):
+                    try:
+                        w.adjustSize()
+                        w.move(a)
+                    except RuntimeError:
+                        pass
+                QTimer.singleShot(0, _settle)
+        finally:
+            self._fitting = False
 
 
 class OverlayWidget(QWidget, ScreenSignalMixin):
@@ -474,13 +546,14 @@ class OverlayWidget(QWidget, ScreenSignalMixin):
         centre_col.addWidget(self._icon_label)
 
         # Message label
-        self._message = QLabel()
+        # At least two lines for "in esecuzione / monitoraggio attivo" (and similar); a longer prompt grows it (capped).
+        self._message = _FitMessageLabel(
+            52, 210,
+            lambda: self.width() - 32 - (2 * (scaled(18, self) + 4) if self._carousel_prev.isVisible() else 0))
         self._message.setObjectName("overlay_message")
         self._message.setWordWrap(True)
         self._message.setTextFormat(Qt.TextFormat.RichText)
         self._message.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        # Two lines for "in esecuzione / monitoraggio attivo" (and similar).
-        self._message.setFixedHeight(scaled(52, self))
         centre_col.addWidget(self._message)
 
         # Counter (e.g. "2 / 5") below message, centred
@@ -1481,6 +1554,28 @@ class OverlayWidget(QWidget, ScreenSignalMixin):
                 return screen
         return self._get_active_screen()
 
+    # For ui_scale_floor: the card's smallest text at 100% (its hints and captions), and the fewest real pixels
+    # that text can have and still be read once the monitor has blown a low display mode up to its own size.
+    _SMALLEST_FONT_DIP = 9
+    _MIN_TEXT_PX = 7.5
+
+    def ui_scale_floor(self) -> float:
+        """How far the automatic scale may take this card down (ui.helpers.ui_scale asks).
+
+        A game that switches the display to 800x600 leaves the whole desktop 800x600 real pixels, which the monitor
+        then stretches over its panel: everything on it looks several times bigger, the card included, and the
+        same size as on the desktop would mean text a few pixels tall - a smear (the first version of this, which
+        followed the main window's scale down to 50%). The card goes as small as its smallest text allows and no
+        smaller: as close to its usual size as that screen can show it legibly. Never past 100% for it (a dense
+        screen's own growth is left as it is)."""
+        try:
+            dpr = float(self._scale_dpr() or 1.0)
+        except Exception:
+            dpr = 1.0
+        if dpr <= 0:
+            return 0.0
+        return max(0.0, min(1.0, self._MIN_TEXT_PX / (self._SMALLEST_FONT_DIP * dpr)))
+
     def _scale_dpr(self) -> float:
         """Device pixel ratio of scale_screen(), for pixmaps."""
         try:
@@ -1988,14 +2083,40 @@ class OverlayWidget(QWidget, ScreenSignalMixin):
         show_exe_icon(self._icon_label, self._context_exe, scaled(24, self), "🎮",
                       self._scale_dpr())
         self._title.setText(t("app.name"))
-        # The install folder's name, beside the detected one (a program a list of known names has not met reads as a game of its own name)
+        # (the arrows first: whether they flank the message is part of how wide its lines are)
+        show_arrows = n > 1
+        self._carousel_prev.setVisible(show_arrows)
+        self._carousel_next.setVisible(show_arrows)
+        self._carousel_counter.setVisible(show_arrows)
+        # The name on at most two lines, cut with "…" past them (the whole of it on hover); the install folder's name,
+        # when it adds something (a program a list of known names has not met reads as a game of its own name), on a
+        # line of its own in a dimmer tone, so it does not read as more of the name.
         from ui.unknown_history import folder_reference
+        from ui.helpers import wrap_elide
         _ref = folder_reference(h)
-        _ref_txt = f" · {t('unknown_history.folder_ref', folder=html.escape(_ref))}" if _ref else ""
+        width = self._message_width() - scaled(6, self)
+        self._message.ensurePolished()
+        bold = QFont(self._message.font())
+        bold.setBold(True)
+        name_lines, name_cut = wrap_elide(game_name, bold, width, 2)
+        name_html = "<br>".join(html.escape(line) for line in name_lines)
+        small = scaled(11, self)
+        ref_html = ""
+        if _ref:
+            ref_font = QFont(self._message.font())
+            ref_font.setPixelSize(max(1, small))
+            ref_line = wrap_elide(t("unknown_history.folder_ref", folder=_ref), ref_font, width, 1)[0][0]
+            ref_html = (f"<br><span style='color:{palette('text_reference')};font-size:{small}px;'>"
+                        f"{html.escape(ref_line)}</span>")
         self._message.setText(
-            f"<b>{game_name}</b> {t('overlay.detected_msg')}<br>"
-            f"<span style='color:{palette('text_secondary')};font-size:{scaled(11, self)}px;'>{t('overlay.save_detected')}{_ref_txt}</span>"
+            f"<b>{name_html}</b> {t('overlay.detected_msg')}<br>"
+            f"<span style='color:{palette('text_secondary')};font-size:{small}px;'>{t('overlay.save_detected')}</span>"
+            f"{ref_html}"
         )
+        tip = [game_name] if name_cut else []
+        if _ref:
+            tip.append(t("unknown_history.folder_ref", folder=_ref))
+        self._message.setToolTip("\n".join(tip) if (name_cut or _ref) else "")
         self._hide_dashboard()
         self._clear_buttons()
         self._add_btn(self._btn_area, t("overlay.add_to_library"), "add_game", primary=True)
@@ -2011,14 +2132,18 @@ class OverlayWidget(QWidget, ScreenSignalMixin):
         # Rewire explicitly: a previous notification may have pointed the
         # shared suppress button at a different handler.
         self._set_suppress_link("dont_show_again", self._on_suppress)
-        show_arrows = n > 1
-        self._carousel_prev.setVisible(show_arrows)
-        self._carousel_next.setVisible(show_arrows)
-        self._carousel_counter.setVisible(show_arrows)
         if show_arrows:
             self._carousel_counter.setText(f"{idx + 1} / {n}")
             self._carousel_prev.setEnabled(idx > 0)
             self._carousel_next.setEnabled(idx < n - 1)
+
+    def _message_width(self) -> int:
+        """The width the message's lines get, from the card's: its width is fixed, the label's own is not known
+        before the first layout (640 px, the default, until the card is shown) nor right after the scale changed."""
+        m = self.layout().contentsMargins() if self.layout() is not None else None
+        side = (m.left() + m.right()) if m is not None else 32
+        arrows = 2 * (self._carousel_prev.width() + 4) if self._carousel_prev.isVisibleTo(self) else 0
+        return max(40, self.width() - side - arrows)
 
     def show_game_added(self, game_name: str, exe_path: str = "",
                         then_track: bool = False, engine: str = ""):

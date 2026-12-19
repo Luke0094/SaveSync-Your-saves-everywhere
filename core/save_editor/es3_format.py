@@ -30,6 +30,14 @@ class Es3Format(JsonFormat):
         if not is_encrypted(data):
             # Encryption is optional, and most games leave it off.
             return super().load(data)
+        if data.startswith(b"Encrypted"):
+            # Text, not Easy Save's binary IV + blocks: another AES scheme (see salted_aes_json_format), whose
+            # Base64 length passes the block test below now and then - never worth a password hunt.
+            raise SaveEditorError("not an Easy Save 3 file")
+        if len(data) <= 16 or (len(data) - 16) % 16:
+            # Encrypted Easy Save is a 16-byte IV and whole AES blocks: bytes of any other length cannot be one, and
+            # hunting the game's archives for a password (tens of seconds on a large game) would be for nothing.
+            raise SaveEditorError("not an Easy Save 3 file")
         # Probe round-trips may already carry the password the first reader
         # found — skip a second archive hunt.
         if not self._password:

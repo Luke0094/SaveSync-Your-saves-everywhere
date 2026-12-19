@@ -1547,7 +1547,8 @@ class SearchFlowMixin:
         confirmed candidate as the saved primary when it is one, the others as
         merely applied — so a later search knows what has already been used.
         """
-        _urls = [u for u in (sel.get('urls') or []) if u not in (self._store_urls or [])]
+        from core.store_links import english_links
+        _urls = [u for u in english_links(sel.get('urls') or []) if u not in (self._store_urls or [])]
         anything = bool(
             sel.get('name') or sel.get('description') or sel.get('developer')
             or sel.get('year') or sel.get('images') or sel.get('tags')
@@ -1618,15 +1619,10 @@ class SearchFlowMixin:
     def _result_site_urls(self, result) -> list[str]:
         """All site URLs carried by a search result: the store page plus any
         extra site pages (e.g. the VNDB entry page)."""
-        urls: list[str] = []
-        u = (getattr(result, 'store_url', '') or '').strip()
-        if u:
-            urls.append(u)
-        for eu in (getattr(result, 'extra_urls', None) or []):
-            eu = (eu or '').strip()
-            if eu and eu not in urls:
-                urls.append(eu)
-        return urls
+        # (in the form the URL chips keep them - a DLsite page as its English one - so one already there is known)
+        from core.store_links import english_links
+        return english_links([getattr(result, 'store_url', '') or '']
+                             + list(getattr(result, 'extra_urls', None) or []))
 
     def _new_result_languages(self, result) -> list[str]:
         """The result's languages the form does not list yet, English first."""

@@ -611,6 +611,25 @@ def rebase_targets_identical(old_exe: str, new_exe: str, save_paths) -> bool:
     return seen
 
 
+def rebase_targets_covered(old_exe: str, new_exe: str, save_paths) -> bool:
+    """True when every rebase target that already holds saves already holds every save of the location it
+    was rebased from, byte for byte (save_data_covered: what only the target has does not matter) - a copy
+    made by hand, or the same saves left by an earlier switch. Moving onto it loses nothing, so there is
+    nothing to ask. False as soon as one is missing or differs, or a target has content while the location
+    it comes from has none to compare with."""
+    if not old_exe or not save_paths:
+        return False
+    seen = False
+    for p in save_paths:
+        hit = rebase_path_for_new_exe(old_exe, new_exe, p)
+        if hit is None or not path_has_content(Path(hit[0])):
+            continue
+        seen = True
+        if not path_has_content(Path(p)) or not save_data_covered(Path(p), Path(hit[0])):
+            return False
+    return seen
+
+
 def rebase_targets_have_existing_saves(old_exe: str, new_exe: str, save_paths) -> bool:
     """True when rebasing *save_paths* from *old_exe* to *new_exe* would land
     on a location that already has its OWN save content — a genuine second,
@@ -741,6 +760,10 @@ class GameEntry:
     save_paths_confirmed: bool = False   # True once user has confirmed/chosen save paths
     icon_path: Optional[str] = None
     cover_focus: str = "center"            # 3x3 grid position for cover cropping (top-left, top-center, top-right, center-left, center, center-right, bottom-left, bottom-center, bottom-right)
+    # The same framing for the wide cards and the list's square thumbnail, each its own: one aspect's crop is
+    # not another's. Empty: the view shows cover_focus (what every view showed before they were separate).
+    cover_focus_wide: str = ""
+    cover_focus_list: str = ""
     machine_id: Optional[str] = None       # last backup machine
     cloud_metadata: dict = field(default_factory=dict)
     # Per-game backup settings
@@ -844,10 +867,18 @@ class GameEntry:
     # Dicts rather than a dataclass: entries written by an older version
     # simply lack keys, and every reader here treats a missing key as empty.
     reviews: list[dict] = field(default_factory=list)
+    # "Keep me posted when a new version is out" (core.update_watch): {on, marks, found, dismissed} - the opt-in, the
+    # baseline of the game's pages at the last look, the announcement waiting on the card, those already read. It
+    # follows the game to the other PCs; when the next look is due does not (update_checks.json, on each PC).
+    update_watch: dict = field(default_factory=dict)
 
     def record_path_chain(self, path: str, chain: str):
-        """Remember where the saves in *path* belong."""
+        """Remember where the saves in *path* belong. Never a chain that climbs out, names a drive or a share
+        (core.zip_guard.chain_refusal): it would be followed by every restore."""
         if not path or not chain:
+            return
+        from core.zip_guard import chain_refusal
+        if chain_refusal(chain):
             return
         self.save_path_chains = dict(self.save_path_chains or {})
         self.save_path_chains[str(path)] = chain

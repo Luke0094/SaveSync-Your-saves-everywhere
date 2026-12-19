@@ -143,6 +143,66 @@ class _Format:
     def set_field(self, path: tuple, value) -> None:
         raise NotImplementedError
 
+    # ── new entries ──────────────────────────────────────────────────────────
+    #
+    # Only where a save keeps a plain table of id -> number (an RPG Maker party's bag: how many of item 12 it
+    # holds) is an entry ADDED rather than changed: the game reads the table as it finds it, so a new id is a new
+    # thing carried. Formats that cannot say so answer None / refuse.
+
+    def find_container(self, tail: tuple):
+        """The path of the first table whose labels end with *tail* (``("party", "_items")``), or None."""
+        return None
+
+    def table_at(self, path: tuple):
+        """The table the value at *path* sits in, when it can take a new entry, or None.
+
+        A table here is a container holding nothing but plain values of ONE kind - names to counts, ids to
+        counts, a list of names - so a new entry is one more of the same and the game reads it as it reads the
+        others. ``{"box": where the table is (for add_entry), "key": "str" | "int" | "index" (a list: added at
+        the end), "kind": the values' kind, "taken": the keys it already has, as text}``.
+
+        Only the shapes a collection takes (TABLE_KINDS): names or ids to numbers or flags (an inventory's counts,
+        stats, unlocked scenes), and lists of names. A dict of words (a character's display settings) or a list of
+        numbers (a colour, a position: fixed in length) is the game's own machinery, not something to add to."""
+        return None
+
+    def add_entry(self, container: tuple, key, value) -> None:
+        raise SaveEditorError("this save cannot take new entries")
+
+    def remove_entry(self, container: tuple, key) -> None:
+        """Undo add_entry (a check after it failed)."""
+        raise SaveEditorError("this save cannot take new entries")
+
+    def find_list(self, tail: tuple):
+        """The path of the first list whose labels end with *tail* (RPG Maker's switches and variables), or None."""
+        return None
+
+    def fill_slot(self, container: tuple, index, value) -> None:
+        """Put *value* at *index* of the list at *container*, where it has nothing yet (null, or not that long):
+        a switch or variable the game never set. Formats that cannot say so refuse."""
+        raise SaveEditorError("this save cannot take new entries")
+
+    def clear_slot(self, container: tuple, index) -> None:
+        """Undo fill_slot."""
+        raise SaveEditorError("this save cannot take new entries")
+
+    def item_lists(self) -> list:
+        """Lists of [object, count] rows that can take one more - an inventory keeping the game's own object per
+        item (Ren'Py: core.engines.renpy.RenpySave.item_lists). ``[{"box", "label", "held": ids in it, "choices":
+        [{"ref", "id", "name", "cls"}]}]``; [] for a format that keeps none."""
+        return []
+
+    def add_row(self, container, ref, count: int) -> None:
+        raise SaveEditorError("this save cannot take new rows")
+
+    def remove_row(self, container) -> None:
+        """Undo add_row."""
+        raise SaveEditorError("this save cannot take new rows")
+
+
+# What a table's values may be (_Format.table_at), by its kind of key.
+TABLE_KINDS = {"str": ("int", "float", "bool"), "int": ("int", "float", "bool"), "index": ("str",)}
+
 
 def _leading_group(label: str) -> str:
     """The container a value sits in, when its own name says so.

@@ -173,12 +173,22 @@ class PathRow(QFrame):
         from core.registry_saves import registry_display as _reg_disp
         _disp = (f"🗝 {_reg_disp(self._path)}" if _is_reg(self._path)
                  else self._path)
-        path_lbl = QLabel(_disp)
+        # Shortened in the MIDDLE: cut on the right, every save file beside a game's program (Save04.rvdata2,
+        # Save05.rvdata2...) read as the same install-folder path, several times over - the file name is the part that
+        # tells them apart.
+        from ui.helpers import ElidedLabel
+        if _is_reg(self._path):
+            path_lbl = QLabel(_disp)
+            path_lbl.setToolTip(t('auto_scan.registry_key_tooltip'))
+            path_lbl.setWordWrap(False)
+        else:
+            path_lbl = ElidedLabel(_disp)      # (the whole path on hover when shortened)
         path_lbl.setObjectName("path_row_path")
-        path_lbl.setToolTip(_disp if not _is_reg(self._path)
-                            else t('auto_scan.registry_key_tooltip'))
         path_lbl.setMinimumWidth(scaled(60, self))
-        path_lbl.setWordWrap(False)
+        self._path_lbl = path_lbl
+        self._path_disp = _disp
+        self._outer = outer
+        self._grouped = False
 
         # Version badge — only for a path that lives INSIDE a specific
         # tracked version's own install folder (see _version_label_for_path),
@@ -218,6 +228,8 @@ class PathRow(QFrame):
                       policy_h=QSizePolicy.Policy.Fixed,
                       policy_v=QSizePolicy.Policy.Fixed)
         rm_btn.clicked.connect(lambda: self.remove_requested.emit(self._path))
+        self._rm_btn = rm_btn
+        self._read_only = False
 
         row.addWidget(self.checkbox)
         row.addWidget(path_lbl, 1)
@@ -265,9 +277,38 @@ class PathRow(QFrame):
     def _on_path_toggled(self, checked: bool) -> None:
         if self.file_list is not None:
             try:
-                self.file_list.set_selectable(bool(checked))
+                self.file_list.set_selectable(bool(checked) and not self._read_only)
             except RuntimeError:
                 pass
+
+    def set_grouped(self, on: bool, indent: int = 0) -> None:
+        """A save FILE shown under its folder's heading (see AddGameDialog._regroup_paths): indented, and named
+        by its file name alone - the folder is on the heading - with the whole path on hover. Off: as built."""
+        if on == self._grouped and (not on or self._outer.contentsMargins().left() == 10 + indent):
+            return
+        self._grouped = bool(on)
+        m = self._outer.contentsMargins()
+        self._outer.setContentsMargins(10 + (indent if on else 0), m.top(), m.right(), m.bottom())
+        text = f"\U0001f4c4 {Path(self._path).name}" if on else self._path_disp
+        lbl = self._path_lbl
+        if hasattr(lbl, "setFullText"):
+            lbl.setFullText(text)
+        else:
+            lbl.setText(text)
+        # (the label shows no tip of its own unless it is cut short: the row's comes up instead)
+        self.setToolTip(self._path if on else "")
+
+    def is_grouped(self) -> bool:
+        return self._grouped
+
+    def set_read_only(self, on: bool = True) -> None:
+        """Shown, not edited (a game that is not installed on this PC): the tick, the ✕ and the file ticks are
+        locked - a file tick is written to the settings at once, not on Save - and the folder can still be opened
+        and its files looked at."""
+        self._read_only = bool(on)
+        self.checkbox.setEnabled(not on)
+        self._rm_btn.setVisible(not on)
+        self._on_path_toggled(self.checkbox.isChecked())
 
     def refresh_files(self) -> None:
         """Re-read this path's file exclusions from the store and redraw."""

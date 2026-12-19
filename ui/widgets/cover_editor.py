@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 CARD_W, CARD_H = 186, 240          # the library card's real cover size
 _INFO_TOP, _INFO_H = 130, 110      # its bottom info overlay (GameCard._build)
+_WIDE_INFO_H = 98                  # the wide card's info box, at its bottom (GameCard._build)
 
 
 class _PreviewLabel(QLabel):
@@ -35,11 +36,11 @@ class _PreviewLabel(QLabel):
     dragged = Signal(int, int)     # dx, dy in pixels
     zoomed = Signal(int)           # wheel steps, +in / -out
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, size=(CARD_W, CARD_H)):
         super().__init__(parent)
         self._last: QPoint | None = None
         self.setCursor(Qt.CursorShape.OpenHandCursor)
-        self.setFixedSize(CARD_W, CARD_H)
+        self.setFixedSize(*size)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
     def mousePressEvent(self, event):
@@ -75,10 +76,16 @@ class CoverCustomEditor(QWidget):
     _ZOOM_STEP = 10
 
     def __init__(self, source: QPixmap, game_name: str = "",
-                 focus: str = "center", parent=None):
+                 focus: str = "center", parent=None, view: str = "classic"):
         super().__init__(parent)
-        from ui.widgets.game_items import parse_cover_focus
+        from ui.widgets.game_items import COVER_FRAMES, parse_cover_focus
         self._src = source
+        # The frame being framed: the view's own shape (the classic card, the wide card, the list's thumbnail drawn
+        # larger), and where that view's info box sits over it - the list has none.
+        self._view = view if view in COVER_FRAMES else "classic"
+        self._fw, self._fh = COVER_FRAMES[self._view]
+        self._info_geo = {"classic": (_INFO_TOP, _INFO_H),
+                          "wide": (self._fh - _WIDE_INFO_H, _WIDE_INFO_H)}.get(self._view)
         self._game_name = game_name
         mode, zoom, x, y = parse_cover_focus(focus)
         self._mode, self._zoom, self._x, self._y = mode, zoom, x, y
@@ -108,8 +115,8 @@ class CoverCustomEditor(QWidget):
         preview_row.addStretch()
 
         self._stage = QWidget()
-        self._stage.setFixedSize(CARD_W, CARD_H)
-        self._preview = _PreviewLabel(self._stage)
+        self._stage.setFixedSize(self._fw, self._fh)
+        self._preview = _PreviewLabel(self._stage, (self._fw, self._fh))
         self._preview.move(0, 0)
         self._preview.setStyleSheet(
             f"background:{palette('bg_elevated')};border-radius:10px;")
@@ -119,9 +126,10 @@ class CoverCustomEditor(QWidget):
         # The card's own bottom overlay, reproduced at its real geometry so the
         # toggle shows how much of the framing the panel actually covers.
         self._info_panel = QWidget(self._stage)
-        self._info_panel.setGeometry(0, _INFO_TOP, CARD_W, _INFO_H)
+        info_top, info_h = self._info_geo or (self._fh, 0)
+        self._info_panel.setGeometry(0, info_top, self._fw, info_h)
         self._info_name = QLabel(self._game_name or t("common.unknown"), self._info_panel)
-        self._info_name.setGeometry(10, 6, CARD_W - 20, 18)
+        self._info_name.setGeometry(10, 6, self._fw - 20, 18)
         self._info_panel.setVisible(False)
         self._info_panel.raise_()
 
@@ -179,6 +187,7 @@ class CoverCustomEditor(QWidget):
         self._info_cb = QCheckBox(t("library.cover_show_info"))
         self._info_cb.setToolTip(t("library.cover_show_info_tooltip"))
         self._info_cb.toggled.connect(self._info_panel.setVisible)
+        self._info_cb.setVisible(self._info_geo is not None)      # (the list's thumbnail has no box over it)
         bottom_row.addWidget(self._info_cb)
         bottom_row.addStretch()
         self._reset_btn = QPushButton(t("library.cover_reset"))
@@ -246,7 +255,7 @@ class CoverCustomEditor(QWidget):
         that term is negative, so dragging right lowers the position — with it
         smaller (fit mode) it is positive and dragging right raises it."""
         sw, sh = self._scaled_size()
-        denom_x, denom_y = CARD_W - sw, CARD_H - sh
+        denom_x, denom_y = self._fw - sw, self._fh - sh
         if denom_x:
             self._x = max(0.0, min(1.0, self._x + dx / denom_x))
         if denom_y:
@@ -262,8 +271,8 @@ class CoverCustomEditor(QWidget):
     def _scaled_size(self) -> tuple[int, int]:
         """Size the source takes at the current mode/zoom — the same scaling
         render_cover does, needed here to turn a pixel drag into a position."""
-        tw = max(1, int(round(CARD_W * self._zoom)))
-        th = max(1, int(round(CARD_H * self._zoom)))
+        tw = max(1, int(round(self._fw * self._zoom)))
+        th = max(1, int(round(self._fh * self._zoom)))
         if self._src.isNull():
             return tw, th
         if self._mode == "stretch":
@@ -292,7 +301,7 @@ class CoverCustomEditor(QWidget):
             # a preview drawn at fewer pixels than the thing it stands for
             # would show framing that looks rougher than the result.
             self._preview.setPixmap(
-                render_cover(self._src, CARD_W, CARD_H, self.focus_string(),
+                render_cover(self._src, self._fw, self._fh, self.focus_string(),
                              display_scale()))
         else:
             self._preview.setText("🖼️")

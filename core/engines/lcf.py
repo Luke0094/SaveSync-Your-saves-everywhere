@@ -9,12 +9,13 @@ chunks. Every chunk is kept as the bytes it arrived as; only the ones worth
 editing are decoded. Rebuilding therefore reproduces the file exactly, and a
 chunk this reader does not understand cannot be damaged by one it does.
 
-Not yet checked against a save from a real game: none of the reference
-projects ships one. The byte-exact round trip is what makes that acceptable —
-a file this reader gets wrong fails to rebuild and is refused as read-only,
-rather than written back broken.
+Checked against a real game's save (2026-12): it is what showed the variables
+are four-byte integers (liblcf: std::vector<int32_t>), not packed ones - a
+mistake a byte-exact round trip cannot catch, since packed integers re-encode
+to the same bytes; editing one would have shifted every variable after it.
 """
 import logging
+import struct
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,10 @@ SYS_SAVE_COUNT = 0x83
 
 # Inside the inventory chunk (liblcf: ChunkSaveInventory). These are the
 # numbers anyone actually opens a save editor to change.
+INV_ITEM_SIZE = 0x0B           # how many kinds of item the party carries
+INV_ITEM_IDS = 0x0C            # their ids, 16-bit little-endian each
+INV_ITEM_COUNTS = 0x0D         # how many of each, a byte each (the engine's most is 99)
+INV_ITEM_USAGE = 0x0E          # uses left of each, a byte each
 INV_GOLD = 0x15
 INV_NAMED = {
     0x15: "gold",
@@ -113,20 +118,11 @@ def write_chunks(chunks: list, terminate: bool = True) -> bytes:
     return bytes(out)
 
 
-def _int_array(payload: bytes) -> list:
-    out, pos = [], 0
-    while pos < len(payload):
-        v, pos = read_int(payload, pos)
-        out.append(v)
-    return out
-
-
-def _write_int_array(values: list) -> bytes:
-    return b"".join(write_int(v) for v in values)
-
-
 class LsdSave:
-    """One .lsd, decoded far enough to edit the numbers in it."""
+    """One .lsd, decoded far enough to edit the numbers in it.
+
+    A value finds its bytes by the chunk's ID, not its place: a chunk liblcf leaves out while it holds its default
+    (the gold, at 0) is put in when it is given another, and the chunks after it do not move under the others."""
 
     def __init__(self):
         self._header = b""
@@ -147,45 +143,69 @@ class LsdSave:
         if not self._values:
             raise LcfError("no editable values found")
 
+    def _items(self, subs: dict):
+        """[(id, count)] of the party's items, or None when the four lists do not agree (then they are not offered)."""
+        ids_raw = subs.get(INV_ITEM_IDS, b"")
+        counts = subs.get(INV_ITEM_COUNTS, b"")
+        if len(ids_raw) % 2 or len(ids_raw) // 2 != len(counts):
+            return None
+        usage = subs.get(INV_ITEM_USAGE)
+        if usage is not None and len(usage) != len(counts):
+            return None
+        size = subs.get(INV_ITEM_SIZE)
+        if size is not None:
+            try:
+                if read_int(size, 0)[0] != len(counts):
+                    return None
+            except LcfError:
+                return None
+        ids = struct.unpack(f"<{len(counts)}H", ids_raw) if counts else ()
+        return list(zip(ids, counts))
+
     def _collect(self) -> list:
         out = []
         for i, (cid, payload) in enumerate(self._chunks):
             if cid == SAVE_INVENTORY:
-                subs, _term = read_chunks(payload)
-                for j, (sub, raw) in enumerate(subs):
-                    if sub in INV_NAMED:
-                        try:
-                            value, _ = read_int(raw, 0)
-                        except LcfError:
-                            continue
-                        out.append({"kind": "int", "name": INV_NAMED[sub],
-                                    "where": ("inventory", i, j), "value": value})
+                subs = dict(read_chunks(payload)[0])
+                for item_id, count in self._items(subs) or ():
+                    out.append({"kind": "int", "name": f"items.{item_id}",
+                                "where": ("items", i, item_id), "value": count})
+                for sub, name in INV_NAMED.items():
+                    if sub not in subs and sub != INV_GOLD:
+                        continue          # (left out at its default; the gold is offered all the same)
+                    try:
+                        value = read_int(subs[sub], 0)[0] if sub in subs else 0
+                    except LcfError:
+                        continue
+                    out.append({"kind": "int", "name": name, "where": ("inventory", i, sub), "value": value})
             elif cid == SAVE_SYSTEM:
-                subs, _term = read_chunks(payload)
-                for j, (sub, raw) in enumerate(subs):
-                    if sub == SYS_VARIABLES:
-                        for k, v in enumerate(_int_array(raw)):
-                            out.append({"kind": "int", "name": f"variable {k + 1}",
-                                        "where": ("variables", i, j, k), "value": v})
-                    elif sub == SYS_SWITCHES:
-                        for k, v in enumerate(raw):
-                            out.append({"kind": "bool", "name": f"switch {k + 1}",
-                                        "where": ("switches", i, j, k),
-                                        "value": bool(v)})
-                    elif sub == SYS_SAVE_COUNT:
-                        try:
-                            value, _ = read_int(raw, 0)
-                        except LcfError:
-                            continue
+                subs = dict(read_chunks(payload)[0])
+                raw = subs.get(SYS_VARIABLES)
+                if raw is not None and len(raw) % 4 == 0:
+                    for k, v in enumerate(struct.unpack(f"<{len(raw) // 4}i", raw)):
+                        out.append({"kind": "int", "name": f"variable {k + 1}",
+                                    "where": ("variables", i, SYS_VARIABLES, k), "value": v})
+                raw = subs.get(SYS_SWITCHES)
+                if raw is not None:
+                    for k, v in enumerate(raw):
+                        out.append({"kind": "bool", "name": f"switch {k + 1}",
+                                    "where": ("switches", i, SYS_SWITCHES, k), "value": bool(v)})
+                if SYS_SAVE_COUNT in subs:
+                    try:
+                        value = read_int(subs[SYS_SAVE_COUNT], 0)[0]
+                    except LcfError:
+                        value = None
+                    if value is not None:
                         out.append({"kind": "int", "name": "save count",
-                                    "where": ("system", i, j), "value": value})
+                                    "where": ("system", i, SYS_SAVE_COUNT), "value": value})
         return out
 
     # ── the values ───────────────────────────────────────────────────────────
 
     def values(self) -> list:
-        return [(i, v["name"], v["kind"], v["value"])
-                for i, v in enumerate(self._values)]
+        """(where, name, kind, value) for every value: *where* says which value it is - the same after an item is
+        added before it, which a place in this list would not (an edit queued with an add would land on another)."""
+        return [(v["where"], v["name"], v["kind"], v["value"]) for v in self._values]
 
     def groups(self) -> list:
         """What each value IS — a switch, a variable, an inventory count, the
@@ -197,31 +217,197 @@ class LsdSave:
         """
         return [v["where"][0] for v in self._values]
 
-    def set_value(self, index: int, value) -> None:
-        v = self._values[index]
+    def _subs(self, at: int):
+        cid, payload = self._chunks[at]
+        subs, terminated = read_chunks(payload)
+        return cid, subs, terminated
+
+    def _put(self, at: int, cid: int, subs: list, terminated: bool) -> None:
+        self._chunks[at] = (cid, write_chunks(subs, terminated))
+
+    @staticmethod
+    def _set_sub(subs: list, sub_id: int, raw: bytes) -> None:
+        """*sub_id*'s payload is *raw*: replaced where it is, or put in before the first chunk with a higher id."""
+        for n, (sid, _old) in enumerate(subs):
+            if sid == sub_id:
+                subs[n] = (sub_id, raw)
+                return
+        at = next((n for n, (sid, _r) in enumerate(subs) if sid > sub_id), len(subs))
+        subs.insert(at, (sub_id, raw))
+
+    def set_value(self, where, value) -> None:
+        """*where*: a value's first item from values() (an index into it is still taken)."""
+        if isinstance(where, int):
+            v = self._values[where]
+        else:
+            v = next((x for x in self._values if x["where"] == tuple(where)), None)
+            if v is None:
+                raise LcfError("no such value in this save")
         where = v["where"]
         kind = where[0]
-        cid, payload = self._chunks[where[1]]
-        subs, sub_terminated = read_chunks(payload)
-        sub_id, raw = subs[where[2]]
+        cid, subs, terminated = self._subs(where[1])
+        got = dict(subs)
 
         if kind in ("inventory", "system"):
-            raw = write_int(int(value))
+            self._set_sub(subs, where[2], write_int(int(value)))
         elif kind == "variables":
-            arr = _int_array(raw)
+            raw = got[where[2]]
+            arr = list(struct.unpack(f"<{len(raw) // 4}i", raw))
+            if not -(1 << 31) <= int(value) < (1 << 31):
+                raise LcfError("a variable is a 32-bit number")
             arr[where[3]] = int(value)
-            raw = _write_int_array(arr)
+            self._set_sub(subs, where[2], struct.pack(f"<{len(arr)}i", *arr))
+        elif kind == "items":
+            if not 0 <= int(value) <= 99:
+                raise LcfError("an item's count is 0 to 99")
+            items = self._items(got)
+            n = [i for i, _c in items].index(where[2])
+            counts = bytearray(got[INV_ITEM_COUNTS])
+            counts[n] = int(value)
+            self._set_sub(subs, INV_ITEM_COUNTS, bytes(counts))
         else:                                   # switches
-            buf = bytearray(raw)
+            buf = bytearray(got[where[2]])
             buf[where[3]] = 1 if value else 0
-            raw = bytes(buf)
+            self._set_sub(subs, where[2], bytes(buf))
 
-        subs[where[2]] = (sub_id, raw)
-        self._chunks[where[1]] = (cid, write_chunks(subs, sub_terminated))
+        self._put(where[1], cid, subs, terminated)
         v["value"] = value
+
+    # ── the party's items: one more, or one taken back ───────────────────────
+
+    def _inventory_at(self):
+        return next((i for i, (cid, _p) in enumerate(self._chunks) if cid == SAVE_INVENTORY), None)
+
+    def item_ids(self):
+        """The ids of the items the party carries, or None when its lists cannot be read (nothing is added then)."""
+        at = self._inventory_at()
+        if at is None:
+            return None
+        items = self._items(dict(self._subs(at)[1]))
+        return None if items is None else [i for i, _c in items]
+
+    def add_item(self, item_id: int, count: int) -> None:
+        """One more kind of item in the party's bag, as the engine keeps it: its id, its count, its uses (none
+        spent), and the number of kinds one higher."""
+        at = self._inventory_at()
+        if at is None:
+            raise LcfError("this save has no inventory")
+        cid, subs, terminated = self._subs(at)
+        got = dict(subs)
+        items = self._items(got)
+        if items is None:
+            raise LcfError("the party's items could not be read")
+        if not 1 <= int(item_id) <= 0xFFFF or not 1 <= int(count) <= 99:
+            raise LcfError("an item is 1 to 65535, its count 1 to 99")
+        if any(i == int(item_id) for i, _c in items):
+            raise LcfError("the party carries it already")
+        ids = got.get(INV_ITEM_IDS, b"") + struct.pack("<H", int(item_id))
+        counts = got.get(INV_ITEM_COUNTS, b"") + bytes([int(count)])
+        usage = got.get(INV_ITEM_USAGE, b"") + b"\x00"
+        self._set_sub(subs, INV_ITEM_SIZE, write_int(len(counts)))
+        self._set_sub(subs, INV_ITEM_IDS, ids)
+        self._set_sub(subs, INV_ITEM_COUNTS, counts)
+        self._set_sub(subs, INV_ITEM_USAGE, usage)
+        self._put(at, cid, subs, terminated)
+        self._values = self._collect()
+
+    def remove_item(self, item_id: int) -> None:
+        """Take back add_item."""
+        at = self._inventory_at()
+        if at is None:
+            return
+        cid, subs, terminated = self._subs(at)
+        got = dict(subs)
+        items = self._items(got)
+        if not items or int(item_id) not in [i for i, _c in items]:
+            return
+        n = [i for i, _c in items].index(int(item_id))
+        ids = bytearray(got[INV_ITEM_IDS])
+        del ids[2 * n:2 * n + 2]
+        counts = bytearray(got[INV_ITEM_COUNTS])
+        del counts[n]
+        self._set_sub(subs, INV_ITEM_SIZE, write_int(len(counts)))
+        self._set_sub(subs, INV_ITEM_IDS, bytes(ids))
+        self._set_sub(subs, INV_ITEM_COUNTS, bytes(counts))
+        if INV_ITEM_USAGE in got:
+            usage = bytearray(got[INV_ITEM_USAGE])
+            del usage[n]
+            self._set_sub(subs, INV_ITEM_USAGE, bytes(usage))
+        self._put(at, cid, subs, terminated)
+        self._values = self._collect()
 
     def dump(self) -> bytes:
         return self._header + write_chunks(self._chunks, self._terminated)
+
+
+# ── the game's database (RPG_RT.ldb): what it calls its switches, variables and items ──────────────────────────
+#
+# The same chunks as a save (liblcf's generated ldb_chunks: LcfDataBase), read only for names. An array is a count,
+# then per entry its id and its fields up to a zero chunk. Checked against a real database: every array is used up
+# to its last byte, ids 1..n in order, and weapons and armour are kinds of item in the one Items table (type 1-5),
+# as the editor has it - there is no table of their own.
+
+DB_HEADER = b"LcfDataBase"
+DB_ITEMS = 0x0D
+DB_SWITCHES = 0x17
+DB_VARIABLES = 0x18
+DB_NAME = 0x01
+DB_ITEM_TYPE = 0x03
+
+
+def _read_struct(data: bytes, pos: int):
+    """({field id: payload}, the position after its zero chunk) for the struct at *pos*."""
+    out = {}
+    while pos < len(data):
+        cid, pos = read_int(data, pos)
+        if cid == 0:
+            return out, pos
+        size, pos = read_int(data, pos)
+        if pos + size > len(data):
+            raise LcfError("chunk runs past the end of the file")
+        out[cid] = data[pos:pos + size]
+        pos += size
+    return out, pos
+
+
+def _read_array(data: bytes) -> list:
+    """[(id, {field id: payload})] for an array chunk's payload."""
+    count, pos = read_int(data, 0)
+    if count > len(data):                 # (every entry takes two bytes at least: a bad count is not looped over)
+        raise LcfError("array count past its size")
+    out = []
+    for _ in range(count):
+        ident, pos = read_int(data, pos)
+        fields, pos = _read_struct(data, pos)
+        out.append((ident, fields))
+    return out
+
+
+def read_database_names(data: bytes) -> dict:
+    """{"switches": {id: raw name}, "variables": {...}, "items": {id: (raw name, item type)}} from RPG_RT.ldb's
+    bytes - the names as the file has them, in no encoding: the database does not say which (see
+    core.engines.rpgmaker_names). Entries with no name are left out."""
+    n, pos = read_int(data, 0)
+    if data[pos:pos + n] != DB_HEADER:
+        raise LcfError("not an RPG Maker 2000/2003 database")
+    top = dict(read_chunks(data[pos + n:])[0])
+    out = {"switches": {}, "variables": {}, "items": {}}
+    for cid, table in ((DB_SWITCHES, "switches"), (DB_VARIABLES, "variables"), (DB_ITEMS, "items")):
+        if cid not in top:
+            continue
+        for ident, fields in _read_array(top[cid]):
+            raw = fields.get(DB_NAME, b"")
+            if not raw:
+                continue
+            if table == "items":
+                try:
+                    kind = read_int(fields[DB_ITEM_TYPE], 0)[0] if DB_ITEM_TYPE in fields else 0
+                except LcfError:
+                    kind = 0
+                out[table][ident] = (raw, kind)
+            else:
+                out[table][ident] = raw
+    return out
 
 
 def loads(data: bytes) -> LsdSave:

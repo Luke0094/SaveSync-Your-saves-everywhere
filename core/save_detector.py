@@ -847,13 +847,15 @@ def _renpy_install_save_dirs(exe_dir: Path) -> list[Path]:
 
 
 def _engine_paths(exe_path: str, game_name: str, appid: Optional[str] = None,
-                  extra_terms: Optional[list[str]] = None) -> list[tuple[int, str]]:
+                  extra_terms: Optional[list[str]] = None, engine: Optional[str] = None) -> list[tuple[int, str]]:
     """
     Returns (score, path) tuples for engine-specific known locations.
     Checked before generic scan.
 
     extra_terms: additional search terms (exe stem, folder name) to try
     alongside game_name when matching AppData subfolders.
+
+    engine: the game's engine when the caller has read it already (None: read here).
     """
     if not exe_path:
         return []
@@ -970,6 +972,20 @@ def _engine_paths(exe_path: str, game_name: str, appid: Optional[str] = None,
         singles = []
     for sf in singles:
         results.append((85, str(sf)))   # return individual save files, not the entire exe_dir
+
+    # Engines that save beside the program under names of their own - AI5WIN's FLAG00, FLAG10..., FlyingShine's
+    # play3r001.dat, sav3.dat...: no extension says what they are, the name does, in a game of that engine only.
+    # Known places like the ones above, so live tracking takes them by their write time: these engines open, write
+    # and close a save in an instant, which an open-file poll every minute all but never sees.
+    from core.engines.game_engine import detect_engine as _engine_of, engine_save_name
+    _named_engine = engine if engine is not None else _engine_of(exe_path=str(exe))
+    if _named_engine:
+        try:
+            named = sorted(f for f in exe_dir.iterdir() if f.is_file() and engine_save_name(_named_engine, f.name))
+        except (PermissionError, OSError):
+            named = []
+        for sf in named:
+            results.append((85, str(sf)))
 
     # ── Unity ─────────────────────────────────────────────────────────────────
     if _SYSTEM == "Windows":
@@ -1280,11 +1296,18 @@ def _looks_like_save_sibling(name_a: str, name_b: str) -> bool:
     """
     if name_a == name_b:
         return False
-    ma = _SAVE_SLOT_RE.match(name_a)
-    mb = _SAVE_SLOT_RE.match(name_b)
+    # The slot number is looked for in the NAME, the extension compared on its own: read on the whole file name, an
+    # extension ending in a digit (RPG Maker VX Ace's .rvdata2, .rvdata2 / .sav2...) was taken for the slot number, so
+    # Save04.rvdata2 and Save05.rvdata2 were never one family - each slot came up as a save path of its own.
+    stem_a, ext_a = os.path.splitext(name_a)
+    stem_b, ext_b = os.path.splitext(name_b)
+    if ext_a.lower() != ext_b.lower():
+        return False
+    ma = _SAVE_SLOT_RE.match(stem_a)
+    mb = _SAVE_SLOT_RE.match(stem_b)
     if not ma or not mb:
         return False
-    return ma.group(1) == mb.group(1) and ma.group(3) == mb.group(3)
+    return ma.group(1).lower() == mb.group(1).lower() and ma.group(3).lower() == mb.group(3).lower()
 
 
 def _dir_has_recent_activity(path_str: str, since_ts: float, slack: float = 2.0,
@@ -2689,7 +2712,8 @@ def detect_save_paths(
                     _t = strip_version_tokens(_t or "")
                     if _t and _t.lower() not in _GENERIC_EXE_STEMS:
                         _live_extra.append(_t)
-                _engine_hits_live = _engine_paths(exe_path, game_name, appid, extra_terms=_live_extra)
+                _engine_hits_live = _engine_paths(exe_path, game_name, appid, extra_terms=_live_extra,
+                                                  engine=game_engine)
             except Exception:
                 _engine_hits_live = []
             since_ts = None
@@ -2777,7 +2801,8 @@ def detect_save_paths(
     engine_hits = []
     if exe_path:
         extra = [t for t in search_terms if t != game_name]
-        engine_hits = sorted(_engine_paths(exe_path, game_name, appid, extra_terms=extra), key=lambda x: -x[0])
+        engine_hits = sorted(_engine_paths(exe_path, game_name, appid, extra_terms=extra, engine=game_engine),
+                             key=lambda x: -x[0])
         logger.info(f"_engine_paths returned {len(engine_hits)} hits: {[(s, p) for s, p in engine_hits]}")
         for score, p in engine_hits:
             # Only the engine's OWN paths (Ren'Py container 92, RPG Maker
@@ -3044,6 +3069,7 @@ def expand_selectable_paths(paths: list[str], max_expand_depth: int = 3,
     """
     from core.backup import _BACKUP_SKIP_DIRS
     from core.registry_saves import is_registry_path as _is_reg
+    from core.engines.game_engine import engine_save_name
     # Configured hints (not the hardcoded constant alone) drive the
     # install-root subfolder pick below, like the rest of detection.
     _hints = effective_save_hints()
@@ -3108,8 +3134,10 @@ def expand_selectable_paths(paths: list[str], max_expand_depth: int = 3,
             out.append(p)
             return
         if any(c.is_file() and is_program_binary(c) for c in direct):
+            # (and the saves its engine names in a way of its own - see engine_save_name)
             for f in sorted((c for c in direct
-                             if c.is_file() and c.suffix.lower() in _SAVE_EXTENSIONS),
+                             if c.is_file() and (c.suffix.lower() in _SAVE_EXTENSIONS
+                                                 or engine_save_name(engine, c.name))),
                             key=lambda c: c.name.lower()):
                 out.append(f)
             for sub in sorted((c for c in direct if c.is_dir()

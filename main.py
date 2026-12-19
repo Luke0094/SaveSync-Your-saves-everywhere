@@ -62,6 +62,7 @@ def setup_logging():
     )
     logging.info(f"=== {APP_NAME} v{APP_VERSION} starting ===")
     _install_uncaught_logger()
+    _install_crash_log()
     # SAVESYNC_DEBUG=1: SaveSync's own DEBUG lines too (INFO is what is written otherwise). The detail of what the windows made for a game
     # did - each dialog adopted, how the system sees it, the typing, the menus - is DEBUG; only what is wrong is INFO or above.
     if os.environ.get("SAVESYNC_DEBUG") == "1":
@@ -70,6 +71,46 @@ def setup_logging():
         logging.info("SAVESYNC_DEBUG=1: SaveSync's DEBUG lines are written too")
     if _tracing_enabled():
         _install_spawn_tracer()
+
+
+_CRASH_LOG = None     # (kept open for the whole run: faulthandler writes to it from wherever the process dies)
+
+
+def _install_crash_log() -> None:
+    """A hard crash (an access violation in Qt or in Python itself) ends the process before any log line or
+    excepthook can say where: the Python stack of every thread is then written to logs/crash.log, with the time
+    and version of the run. Without it such a crash left nothing behind but an entry in Windows' event log."""
+    global _CRASH_LOG
+    try:
+        import faulthandler
+        import time
+        path = LOGS_DIR / "crash.log"
+        try:
+            if path.exists() and path.stat().st_size > 512 * 1024:     # (a log of crashes stays small)
+                path.replace(LOGS_DIR / "crash.log.1")
+        except OSError:
+            pass
+        _CRASH_LOG = open(path, "a", encoding="utf-8")
+        _CRASH_LOG.write(f"--- {APP_NAME} v{APP_VERSION} started {time.strftime('%Y-%m-%d %H:%M:%S')} "
+                         f"(pid {os.getpid()}) ---\n")
+        _CRASH_LOG.flush()
+        faulthandler.enable(file=_CRASH_LOG, all_threads=True)
+    except Exception as e:
+        logging.warning(f"Crash log not available: {e}")
+
+
+def _set_app_user_model_id() -> None:
+    """Run from the sources, the program is python.exe to Windows: its taskbar button is python's, and when Explorer
+    builds the buttons again (a monitor change) it can show python's icon instead of SaveSync's. An id of its own
+    makes the button SaveSync's, with the window's icon. Not for the packaged program: its .exe carries the icon
+    already, and a new id would part its window from a button pinned to the taskbar."""
+    if sys.platform != "win32" or getattr(sys, "frozen", False):
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(f"{APP_NAME}.Desktop")
+    except Exception as e:
+        logging.debug(f"AppUserModelID not set: {e}")
 
 
 def _install_uncaught_logger() -> None:
@@ -934,6 +975,7 @@ def main():
     _choose_qt_platform()
     _seed_cursor_size()
     _remember_primary_monitor()
+    _set_app_user_model_id()
 
     from PySide6.QtWidgets import QApplication
     from PySide6.QtCore import Qt

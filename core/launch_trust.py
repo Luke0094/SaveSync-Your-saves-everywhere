@@ -176,6 +176,44 @@ def approve(game_id: str, target: str) -> None:
     get_config().set(APPROVED_KEY, store)
 
 
+def approved_targets() -> list[tuple[str, str]]:
+    """Every remembered yes on this PC, as (game_id, target) pairs - what Settings lists."""
+    out: list[tuple[str, str]] = []
+    for gid, targets in _store().items():
+        if not isinstance(gid, str):
+            continue
+        out.extend((gid, x) for x in (targets or []) if isinstance(x, str) and x.strip())
+    return out
+
+
+def revoke(pairs) -> int:
+    """Forget the given (game_id, target) answers: Play asks about them again. Returns how many went."""
+    from core.config_manager import get_config
+    store = {k: list(v) for k, v in _store().items() if isinstance(v, list)}
+    gone = 0
+    for gid, target in pairs or ():
+        kept = store.get(gid)
+        if not kept:
+            continue
+        left = [x for x in kept if not (isinstance(x, str) and _norm(x) == _norm(target))]
+        gone += len(kept) - len(left)
+        if left:
+            store[gid] = left
+        else:
+            store.pop(gid, None)
+    if gone:
+        get_config().set(APPROVED_KEY, store)
+    return gone
+
+
+def clear_all() -> int:
+    """Forget every answer: each script, link or shortcut is asked about again at its next Play. Returns how many went."""
+    from core.config_manager import get_config
+    count = len(approved_targets())
+    get_config().set(APPROVED_KEY, {})
+    return count
+
+
 def shown(target: str) -> str:
     """*target* as the question shows it: control characters spelled out, so
     nothing in it is hidden from the player."""

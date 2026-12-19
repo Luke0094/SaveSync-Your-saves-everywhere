@@ -188,6 +188,9 @@ def profile_destination(chain: str):
     None means the chain is relative to the game instead, and cannot be turned
     into a path without knowing where that game is.
     """
+    from core.zip_guard import chain_refusal
+    if chain_refusal(chain):
+        return None              # (one that climbs out, names a drive or a share: never a destination)
     parts = _split(chain)
     if not parts:
         return None

@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton,
 from i18n import t
 from ui import unknown_history
 from ui.exe_icon import show_exe_icon
-from ui.helpers import ElidedLabel, scaled
+from ui.helpers import ElidedLabel, WrapElidedLabel, scaled
 from ui.styles.arrow_icons import chevron_button_style
 from ui.styles.theme import palette, ThemedMixin
 
@@ -56,14 +56,16 @@ class UnknownGamesBanner(QFrame, ThemedMixin):
 
         col = QVBoxLayout()
         col.setSpacing(1)
-        self._name = ElidedLabel("", own_tooltip=False)   # the tip is the exe path
+        # The name on up to two lines, cut with "…" past them; the install path under it in a dimmer tone, so the two
+        # never read as one.
+        self._name = WrapElidedLabel("", max_lines=2, own_tooltip=False)   # the tip is the exe path
         self._name.setObjectName("active_game_name")
         # The overlay's own second line ("New game process detected · folder: …"), then the program's whole path,
         # cut in the middle when it does not fit (the drive and the exe stay) - the full one on hover.
         self._sub = ElidedLabel(t("overlay.save_detected"), own_tooltip=False)
         self._sub.setObjectName("active_game_sub")
         self._path = ElidedLabel("")
-        self._path.setObjectName("active_game_sub")
+        self._path.setObjectName("active_game_path")
         col.addWidget(self._name)
         col.addWidget(self._sub)
         col.addWidget(self._path)
@@ -150,7 +152,7 @@ class UnknownGamesBanner(QFrame, ThemedMixin):
         # The same words as the overlay's notification: the name, then "folder: …" on the line under it.
         ref = unknown_history.folder_reference(entry)
         self._name.setFullText(entry.get("name") or "?")
-        self._name.setToolTip(exe)
+        self._name.setToolTip("\n".join(x for x in (entry.get("name") or "", exe) if x))
         self._sub.setFullText(t("overlay.save_detected") + (
             f" · {t('unknown_history.folder_ref', folder=ref)}" if ref else ""))
         self._sub.setToolTip(exe)

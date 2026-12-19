@@ -133,6 +133,43 @@ def member_refusal(arc_name: str) -> str:
     return ""
 
 
+def chain_refusal(chain: str) -> str:
+    """Why *chain* - where a save folder sits relative to its game or to the user's folder ("www/save",
+    "AppData/Roaming/Studio/Game") - must not be followed; "" when it may. A chain comes with backups from other
+    PCs, a friend or an archive added by hand, and turns into a place files are written: one that climbs out
+    ("../../"), names a drive ("C:"), a network share ("//server") or a hidden stream would send a restore's files
+    anywhere. A chain only ever goes down, by plain folder names."""
+    raw = (chain or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    if raw.startswith("/") or raw.startswith("~"):
+        return "an absolute path, not a chain"  # i18n-ignore (log text)
+    for part in raw.split("/"):
+        if part in ("", "."):
+            continue
+        if part.strip() in ("..", "...") or part.rstrip(" .") == "":
+            return "a way up out of the folder"  # i18n-ignore (log text)
+        if ":" in part:
+            return "a drive or a hidden stream"  # i18n-ignore (log text)
+        if any(ord(c) < 32 for c in part):
+            return "control characters"  # i18n-ignore (log text)
+        if part.rstrip(" .").split(".", 1)[0].strip().lower() in _DEVICE_NAMES:
+            return "a device name"  # i18n-ignore (log text)
+    return ""
+
+
+def inside(path, root) -> bool:
+    """*path* is *root* or below it, by the names alone ("." and ".." worked out, links NOT followed): a Documents
+    or Saved Games folder moved to another drive by a junction is still below the user's folder. Where a file is
+    really written, the restore checks again with links followed."""
+    try:
+        p = os.path.normcase(os.path.abspath(str(path)))
+        r = os.path.normcase(os.path.abspath(str(root))).rstrip("\\/")
+    except (OSError, ValueError, TypeError):
+        return False
+    return p == r or p.startswith(r + os.sep)
+
+
 def forbidden_destination(dest) -> bool:
     """True when *dest* is somewhere no save belongs and a written file does
     something on its own: Windows' folder, and the Start Menu (its Startup
@@ -303,6 +340,68 @@ def write_member(zf: zipfile.ZipFile, name, dest) -> int:
             out.write(chunk)
             written += len(chunk)
     return written
+
+
+# ── When a save was last written, kept through the archive ───────────────────
+#
+# A ZIP entry's own date is local time with no zone, to two seconds: a backup made on one PC and restored on another
+# in another zone, or across a daylight-saving change, came back hours off - and a restore wrote every file "now",
+# so a save looked made at the moment it was put back. The entry also carries the standard "UT" extra field (0x5455:
+# the modification time, UTC, to the second - what Info-ZIP and 7-Zip read and write), and a restore puts that time
+# back on the file it writes; an entry without one gives its local date.
+
+_UT_ID = 0x5455
+
+
+def ut_extra(mtime: float) -> bytes:
+    """The "UT" extra field for an entry modified at *mtime* (a POSIX timestamp)."""
+    import struct
+    stamp = max(0, min(int(mtime), 0xFFFFFFFF))
+    return struct.pack("<HHBI", _UT_ID, 5, 1, stamp)
+
+
+def member_mtime(info: zipfile.ZipInfo):
+    """When the file of the entry *info* was last modified (a POSIX timestamp), or None when the archive does not
+    say: its "UT" field first, else its own local date (1980-01-01, the format's zero, saying nothing)."""
+    import struct
+    import time
+    extra = info.extra or b""
+    i = 0
+    while i + 4 <= len(extra):
+        hid, size = struct.unpack("<HH", extra[i:i + 4])
+        data = extra[i + 4:i + 4 + size]
+        if hid == _UT_ID and len(data) >= 5 and data[0] & 1:
+            return float(struct.unpack("<I", data[1:5])[0])
+        i += 4 + size
+    try:
+        if tuple(info.date_time[:3]) <= (1980, 1, 1):
+            return None
+        return time.mktime(tuple(info.date_time) + (0, 0, -1))
+    except (OverflowError, ValueError, TypeError):
+        return None
+
+
+def keep_mtime(path, info: zipfile.ZipInfo) -> None:
+    """Give the file at *path*, just written from the entry *info*, the time the entry says the save was made."""
+    when = member_mtime(info)
+    if when is None:
+        return
+    try:
+        os.utime(path, (when, when))
+    except (OSError, ValueError, OverflowError):
+        pass
+
+
+def write_file(zf: zipfile.ZipFile, src, arc_name: str) -> None:
+    """``zf.write(src, arc_name)`` with the file's exact modification time kept (the "UT" field, see above)."""
+    import shutil
+    # (a file dated before 1980 - the format's own zero - gets 1980 as its zip date, and its real time in "UT")
+    info = zipfile.ZipInfo.from_file(src, arc_name, strict_timestamps=False)
+    info.compress_type = zf.compression
+    st = os.stat(src)
+    info.extra = (info.extra or b"") + ut_extra(st.st_mtime)
+    with open(src, "rb") as fh, zf.open(info, "w", force_zip64=st.st_size >= 2 ** 31 - 1) as out:
+        shutil.copyfileobj(fh, out, _CHUNK)
 
 
 def hash_member(zf: zipfile.ZipFile, name) -> str:

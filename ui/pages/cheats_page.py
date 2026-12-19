@@ -567,6 +567,66 @@ class _SaveLoadWorker(QThread):
             self.finished.emit(None, exc)
 
 
+# Where the answer to "show this game's switch and variable names?" is kept,
+# per game (see core.save_editor.crypt.game_keys.store_value): "yes" or "no".
+_NAMES_KIND = "rpgm_names"
+_NAMES_ANSWER = "show"
+
+
+class _NamesWorker(QThread):
+    """Reads an RPG Maker game's switch and variable names off the GUI thread.
+
+    Usually a small JSON or Marshal file, but it can be one entry of a packed
+    archive several hundred megabytes long, whose directory has to be walked
+    to find it — on a cold disk that is worth keeping off the page."""
+    done = Signal(object)                  # {"variables": {...}, "switches": {...}} or {}
+
+    def __init__(self, source, parent=None):
+        super().__init__(parent)
+        self._source = source
+
+    def run(self):
+        try:
+            from core.engines.rpgmaker_names import read_names
+            names = read_names(self._source)
+        except Exception as e:             # display only: never fatal
+            logger.debug(f"Save editor: could not read the game's names: {e}")
+            names = {}
+        self.done.emit(names)
+
+
+class _GameLinksWorker(QThread):
+    """Reads how an RPG Maker game ties its variables and switches to its items (read_game_links) off the GUI
+    thread: it goes through every map of the game, which on a large one takes a few seconds."""
+    done = Signal(object)
+
+    def __init__(self, source, parent=None, reader=None):
+        super().__init__(parent)
+        self._source = source
+        self._reader = reader            # (another engine's reader: Ren'Py's scripts, see _load_code_links)
+
+    def run(self):
+        try:
+            if self._reader is not None:
+                links = self._reader(self._source)
+            else:
+                from core.engines.rpgmaker_names import read_game_links
+                links = read_game_links(self._source)
+        except Exception as e:             # display only: never fatal
+            logger.debug(f"Save editor: could not read the game's links: {e}")
+            links = {}
+        self.done.emit(links)
+
+
+_CODE_LINKS_ANSWER = "code_links"        # (per game, with the names' answer: the links from its code on or off)
+
+
+def _read_renpy_code(game_dir) -> dict:
+    """{"renpy": what the game's scripts say} for _GameLinksWorker, or {} when there are no scripts to read."""
+    from core.engines.renpy_code import read_code_cached
+    code = read_code_cached(game_dir)
+    return {"renpy": code} if code else {}
+
 
 class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
     """Pick a game, pick a save, edit what is inside it."""
@@ -586,6 +646,10 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
         self._doc = None
         self._editors = {}          # field path -> widget, for the page shown
         self._pending = {}          # every edit made, whatever page it was on
+        # New entries to put into the save's tables on Apply: {"box", "key", "value", "show", "bag"} - "bag" the
+        # RPG Maker party's table a thing picked by name goes in (_open_bag_picker), "box" any other table
+        # (_open_add_entry). See SaveDocument.add_entry for what is proved before any of it is written.
+        self._pending_adds = []
         self._held = {}             # locked values (🔒 stays until cleared)
         self._hold = None
         self._hold_armed = False    # True after Apply — loop may run when playing
@@ -610,6 +674,17 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
         self._loaded_sig = None     # (mtime, size, content hash) the doc was read from
         self._links = None          # which values the save stores twice (see core.save_editor.links)
         self._links_doc = None      # the document _links was built for
+        # RPG Maker: what the game calls its switches and variables, by row
+        # label — shown beside the number, never instead of it (the label is
+        # what holds and links find a value by). See _maybe_offer_names.
+        self._names = {}
+        self._names_doc = None      # the document _names was read for
+        self._names_raw = None      # what the game's files said (read_names), for where it shows a variable
+        self._names_plan = None     # (doc, (source, game root) or None), see _names_plan_for
+        self._names_offered_doc = None  # the document already asked about
+        self._names_workers = []    # reads still running, kept alive until they finish
+        self._code_links = None     # how the game's code ties values to items (read_game_links), when asked for
+        self._code_links_doc = None
         self._focus_path = None     # the row to bring into view once a page has drawn
         self._render_gen = 0        # bumped per page drawn, so a late scroll can tell it is stale
         self._load_notice = None
@@ -1011,6 +1086,75 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
         self._recipe_retry_btn.setVisible(False)
         self._recipe_retry_btn.clicked.connect(self._retry_with_recipes)
         col.addWidget(self._recipe_retry_btn)
+        # RPG Maker only: show or hide the names the game gives its switches
+        # and variables, once the one-time question has been answered (see
+        # _maybe_offer_names). Hidden for every other save.
+        self._names_btn = QPushButton(t("cheats.names_show"))
+        self._names_btn.setObjectName("form_link_btn")
+        self._names_btn.setFlat(True)
+        self._names_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._names_btn.setVisible(False)
+        self._names_btn.clicked.connect(self._toggle_names)
+        # RPG Maker only, with the game's names read: put in the party's bag an item, weapon or armor it does
+        # not carry yet, picked by name (_open_bag_picker). Written on Apply, like every other edit.
+        names_row = QHBoxLayout()
+        names_row.setSpacing(12)
+        names_row.addWidget(self._names_btn, 0)
+        self._bag_btn = QPushButton(t("cheats.bag_add"))
+        self._bag_btn.setObjectName("form_link_btn")
+        self._bag_btn.setFlat(True)
+        self._bag_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._bag_btn.setToolTip(t("cheats.bag_add_tip"))
+        self._bag_btn.setVisible(False)
+        self._bag_btn.clicked.connect(self._open_bag_picker)
+        names_row.addWidget(self._bag_btn, 0)
+        # Ren'Py: put in a list of [item, count] rows (an inventory keeping the game's own object per item) an item
+        # it does not have yet (_open_rows_picker). Written on Apply, like every other edit.
+        self._rows_btn = QPushButton(t("cheats.rows_add"))
+        self._rows_btn.setObjectName("form_link_btn")
+        self._rows_btn.setFlat(True)
+        self._rows_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._rows_btn.setToolTip(t("cheats.rows_add_tip"))
+        self._rows_btn.setVisible(False)
+        self._rows_btn.clicked.connect(lambda: self._open_rows_picker())
+        names_row.addWidget(self._rows_btn, 0)
+        # RPG Maker, with the game's names read: give a value to a switch or variable the game never set - it has no
+        # row, since the save keeps nothing (nil / null) where it would be (_open_slot_picker). Written on Apply.
+        self._slots_btn = QPushButton(t("cheats.slots_add"))
+        self._slots_btn.setObjectName("form_link_btn")
+        self._slots_btn.setFlat(True)
+        self._slots_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._slots_btn.setToolTip(t("cheats.slots_add_tip"))
+        self._slots_btn.setVisible(False)
+        self._slots_btn.clicked.connect(lambda: self._open_slot_picker())
+        names_row.addWidget(self._slots_btn, 0)
+        # RPG Maker MV/MZ: the links read from the game's own code (its events and database) - which variable or
+        # switch gives or shows which item. Optional, like the names: it reads every map (_toggle_code_links).
+        self._code_btn = QPushButton(t("cheats.code_links_show"))
+        self._code_btn.setObjectName("form_link_btn")
+        self._code_btn.setFlat(True)
+        self._code_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._code_btn.setVisible(False)
+        self._code_btn.clicked.connect(self._toggle_code_links)
+        names_row.addWidget(self._code_btn, 0)
+        names_row.addStretch(1)
+        col.addLayout(names_row)
+        self._bag_pending_row = QWidget()
+        bp = QHBoxLayout(self._bag_pending_row)
+        bp.setContentsMargins(0, 0, 0, 0)
+        bp.setSpacing(8)
+        self._bag_pending_lbl = QLabel("")
+        self._bag_pending_lbl.setObjectName("cheats_holding")
+        self._bag_pending_lbl.setWordWrap(True)
+        bp.addWidget(self._bag_pending_lbl, 1)
+        clear_adds = QPushButton(t("cheats.bag_pending_clear"))
+        clear_adds.setObjectName("form_link_btn")
+        clear_adds.setFlat(True)
+        clear_adds.setCursor(Qt.CursorShape.PointingHandCursor)
+        clear_adds.clicked.connect(self._clear_bag_adds)
+        bp.addWidget(clear_adds, 0)
+        self._bag_pending_row.setVisible(False)
+        col.addWidget(self._bag_pending_row)
         self._hold_lbl = QLabel("")
         self._hold_lbl.setObjectName("cheats_holding")
         self._hold_lbl.setVisible(False)
@@ -1138,6 +1282,7 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
             self._abandon_in_flight_save_load()
             # Edits typed but never applied are not kept for the next visit.
             self._pending = {}
+            self._pending_adds = []
             # Walking away from the editor stops holding: a loop rewriting a
             # file for a screen nobody is looking at is not something to
             # leave running.
@@ -1415,6 +1560,7 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
             self._hold_watch.stop()
             self._doc = None
             self._links = self._links_doc = None
+            self._drop_names()
             self._drop_jump_back()
             self._pending.clear()
             self._editors.clear()
@@ -1456,6 +1602,7 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
         self._doc = None
         self._loaded_path = None
         self._loaded_sig = None
+        self._drop_names()
         self._pending.clear()
         self._held.clear()
         self._editors.clear()
@@ -1815,6 +1962,7 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
             self._doc = None
             self._loaded_path = None
             self._loaded_sig = None
+            self._drop_names()
         # Stay on the panel: the file as it stood before this restore is now
         # the first row of the list, tagged, one click from undoing it. The
         # save list behind it is read again on the way back.
@@ -1967,11 +2115,17 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
             # typed and never applied belongs to the last visit, not this one.
             self._close_load_notice()
             self._pending = {}
+            self._pending_adds = []
             self._page = 0
             self._apply_doc_header(resolved_path)
             self._reset_filters()
             self._render_page()
             self.show_step(self.STEP_EDIT)
+            # A load that finished in the sidebar and is opened from the list
+            # lands here, not in _on_save_load_finished: its question about
+            # the game's names has not been asked yet.
+            self._sync_names_btn()
+            QTimer.singleShot(0, lambda d=self._doc: self._maybe_offer_names(d))
             return
 
         # If a DIFFERENT save file was open previously, purge old structures/AST from memory
@@ -2000,6 +2154,7 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
         self._stop_hold()
         self._hold_watch.stop()
         self._pending = {}
+        self._pending_adds = []
         self._held = {}
         self._hold_armed = False
         self._page = 0
@@ -2012,6 +2167,7 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
         self._subtitle.setText(t("common.please_wait"))
         self._edit_hint.setText("")
         self._recipe_retry_btn.setVisible(False)
+        self._drop_names()
         self._save_btn.setEnabled(False)
         self._reset_filters()
         self._group_combo.blockSignals(True)
@@ -2357,6 +2513,7 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
         # file: see _file_sig.
         self._loaded_sig = _file_sig(path, getattr(doc, "_original", None))
         self._build_links(doc)
+        self._names_from_memory(doc)
         # A manual pick or full sweep that worked is worth remembering: the
         # next save from this game should not need the same detour. Only
         # when it actually says something auto-detection didn't already
@@ -2379,8 +2536,13 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
         self._fill_groups()
         self._render_page()
         self._reset_idle_save_timer()
+        self._sync_names_btn()
         if not shelved:
             self.show_step(self.STEP_EDIT)
+            # After the editor is up, not before: the question is about rows
+            # the person can see. A load finished in the sidebar asks when it
+            # is opened instead (on_sidebar_notice_clicked, _open_editor).
+            QTimer.singleShot(0, lambda d=doc: self._maybe_offer_names(d))
 
 
     def _apply_doc_header(self, path: Path, try_recipes: bool = False):
@@ -2427,6 +2589,7 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
         elif self._doc is not None:
             self.show_step(self.STEP_EDIT)
             self._close_load_notice()
+            QTimer.singleShot(0, lambda d=self._doc: self._maybe_offer_names(d))
 
 
     def reopen_loaded_save(self):
@@ -2510,18 +2673,34 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
                 fields = self._holding(fields, q2, self._filter2_by_value, keep)
         return self._sorted_fields(fields)
 
-    @staticmethod
-    def _holding(fields: list, q: str, by_value: bool, keep: bool) -> list:
+    def _holding(self, fields: list, q: str, by_value: bool, keep: bool) -> list:
         """The *fields* whose name (or value) holds *q* — or, with *keep*
         False, the ones that do not.
 
         The value is matched AS IT IS IN THE SAVE, not the unsaved edit: a
         filter has to keep its set stable while you change values inside it,
         or the row you just edited drops out from under you on the next
-        repaint."""
+        repaint.
+
+        A name the game gives a switch or variable (see _maybe_offer_names)
+        counts as part of the row's name: searching "gold" finds the variable
+        the game calls "Gold found" — and "does not hold" leaves it out. The
+        same for the name of the thing a number counts (core.save_editor.links)."""
         if by_value:
             return [f for f in fields if (q in str(f.value).casefold()) == keep]
-        return [f for f in fields if (q in f.label.casefold()) == keep]
+        names = self._names if self._names_doc is self._doc else None
+        links = self._links if (self._links is not None and self._links_doc is self._doc) else None
+        if not names and links is None:
+            return [f for f in fields if (q in f.label.casefold()) == keep]
+        # ...and so does what the value is a number of, when it is kept under another object's name (the hover
+        # says it: _row_tooltip): searching "chocolate" finds the count stored under the inventory.
+        names = names or {}
+
+        def hit(f) -> bool:
+            if q in f.label.casefold() or q in names.get(f.label, "").casefold():
+                return True
+            return links is not None and f.kind in ("int", "float") and q in self._who_of(f).casefold()
+        return [f for f in fields if hit(f) == keep]
 
     def _sorted_fields(self, fields: list) -> list:
         """*fields* in the order chosen in the sort box (the save's own order
@@ -2836,7 +3015,8 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
         btn.setObjectName("cheats_hold_btn")          # the padlock's look, beside it
         btn.setFixedSize(scaled(24, self), scaled(24, self))
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setToolTip(t("cheats.linked_tip_name" if f.kind == "str" else "cheats.linked_tip"))
+        btn.setToolTip(t("cheats.linked_tip_name" if f.kind == "str" else "cheats.linked_tip") if partners
+                       else t("cheats.game_links_tip"))
         btn.clicked.connect(
             lambda _=False, fld=f, b=btn, ps=partners: self._show_links(b, fld, ps))
         return btn
@@ -2887,9 +3067,1141 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
             if strong or weak:
                 menu.addSeparator()
             add(named, t("cheats.linked_names"))
-        menu.addSeparator()
-        menu.addAction(t("cheats.linked_hint")).setEnabled(False)
+        game = self._game_links_of(f)
+        if game:
+            if strong or weak or named:
+                menu.addSeparator()
+            self._add_game_links(menu, f, game)
+        if self._tally_of(f) or self._renpy_facts_of(f):
+            if strong or weak or named or game:
+                menu.addSeparator()
+            self._add_rows_links(menu, f)
+        if strong or weak or named:
+            menu.addSeparator()
+            menu.addAction(t("cheats.linked_hint")).setEnabled(False)
         menu.exec(btn.mapToGlobal(btn.rect().bottomLeft()))
+
+    def _add_game_links(self, menu, f, links):
+        """The "In the game" part of the link menu: one line per thing the game ties this row to, saying how; a
+        way to its row when the save has one, to add it to the bag when it is a thing not carried yet."""
+        menu.addAction(t("cheats.game_links_title")).setEnabled(False)
+        menu.addSeparator()
+        by_thing = {}
+        for link in links:
+            by_thing.setdefault(tuple(link["to"]), []).append(link)
+        for thing, ties in by_thing.items():
+            table, ident = thing
+            what = t(f"cheats.thing_{table}", id=ident)
+            if ties[0].get("name"):
+                what = f"{what} · {ties[0]['name']}"
+            parts = []
+            for tie in ties:
+                where = f" ({', '.join(tie['where'][:2])})" if tie.get("where") else ""
+                parts.append(t(f"cheats.game_link_{tie['rel']}", cond=tie.get("cond", ""),
+                               text=tie.get("text", "")) + where)
+            target = self._row_of_thing(thing)
+            text = f"{what}: " + "; ".join(parts)
+            if target is not None:
+                act = menu.addAction(f"{text}   =   {self._pending.get(target.path, target.value)}")
+                act.triggered.connect(lambda _=False, tgt=target, src=f: self._goto_field(tgt, src))
+            elif table in ("items", "weapons", "armors") and not self._bag_btn.isHidden() \
+                    and not getattr(self._doc, "read_only", False):
+                act = menu.addAction(f"{text}   —   {t('cheats.game_link_add')}")
+                act.triggered.connect(lambda _=False, tb=table, nm=ties[0].get("name", ""):
+                                      self._open_bag_picker(tb, nm))
+            elif table in ("switches", "variables") and table in self._slot_tables(self._doc) \
+                    and int(ident) not in self._slot_set(self._doc, table):
+                act = menu.addAction(f"{text}   —   {t('cheats.slots_link_set')}")
+                act.triggered.connect(lambda _=False, tb=table, i=ident: self._open_slot_picker(tb, f"#{i}"))
+            else:
+                act = menu.addAction(f"{text}   —   {t('cheats.game_link_absent')}")
+                act.setEnabled(False)
+            act.setToolTip(text)
+
+    # ── what an RPG Maker game calls its switches and variables ──────────────
+    #
+    # The save keeps them by number; the names are in the game's own data
+    # (core.engines.rpgmaker_names). Display only: shown beside the label and
+    # matched by the name search, never written into the label, which is what
+    # holds, links and the round-trip check identify a value by.
+
+    def _drop_names(self):
+        """Forget the names and everything about the document they were for —
+        no reference to it is left here, so releasing it really frees it."""
+        self._names = {}
+        self._names_doc = None
+        self._names_plan = None
+        self._names_offered_doc = None
+        self._code_links, self._code_links_doc = None, None
+        self._code_links_offered_doc = None
+        if hasattr(self, "_names_btn"):
+            self._names_btn.setVisible(False)
+        if hasattr(self, "_code_btn"):
+            self._code_btn.setVisible(False)
+
+    def _who_of(self, f) -> str:
+        """What the thing *f* holds a number of is called (core.save_editor.links), '' when nothing says."""
+        if self._links is None or self._links_doc is not self._doc:
+            return ""
+        try:
+            return self._links.who_is(f)
+        except Exception:
+            return ""
+
+    def _row_tooltip(self, f, game_name: str = "") -> str:
+        lines = [f.label]
+        if game_name:
+            lines.append(t("cheats.row_tip_game_name", name=game_name))
+        who = self._who_of(f) if f.kind in ("int", "float") else ""
+        if who and who.split(" · ")[0] not in f.label:
+            lines.append(t("cheats.row_tip_who", who=who))
+        return "\n".join(lines)
+
+    def _game_name_of(self, f) -> str:
+        if not self._names or self._names_doc is not self._doc:
+            return ""
+        return self._names.get(f.label, "")
+
+    def _game_links_of(self, f) -> list:
+        """How the game ties this row to others (core.engines.rpgmaker_names.game_links_for): a variable to the item
+        an event gives when it reaches a value, or whose text shows it - and back. [] unless the links from the
+        game's code were asked for (_toggle_code_links); the names of the things when the names are on too."""
+        if not self._code_links or self._code_links_doc is not self._doc or "renpy" in self._code_links:
+            return []
+        names = self._names_raw if (self._names and self._names_doc is self._doc) else None
+        from core.engines.rpgmaker_names import game_links_for
+        try:
+            return game_links_for(f.label, self._code_links, names)
+        except Exception:
+            return []
+
+    # ── links from the game's code (optional, like the names) ───────────────
+
+    def _code_links_plan(self, doc):
+        """The names' source, when the game's code can be read for links (MV/MZ, the game's data found from the
+        card or from the save's own folder; Ren'Py, the .rpy scripts of its game folder), else None - a save opened
+        on its own, far from its game, has none."""
+        if doc is not None and self._is_renpy(doc):
+            game_dir = self._renpy_game_dir(doc)
+            return (("renpy", game_dir), game_dir) if game_dir else None
+        plan = self._names_plan_for(doc) if doc is not None else None
+        if plan is None:
+            return None
+        try:
+            from core.engines.rpgmaker_names import can_read_links
+            return plan if can_read_links(plan[0]) else None
+        except Exception:
+            return None
+
+    def _code_links_answer(self, root) -> str:
+        try:
+            from core.save_editor.crypt.game_keys import stored_value
+            return stored_value(_NAMES_KIND, root, _CODE_LINKS_ANSWER)
+        except Exception:
+            return ""
+
+    def _store_code_links_answer(self, root, yes: bool):
+        try:
+            from core.save_editor.crypt.game_keys import store_value
+            store_value(_NAMES_KIND, root, _CODE_LINKS_ANSWER, "yes" if yes else "no")
+        except Exception as e:
+            logger.debug(f"Save editor: could not remember the code links answer: {e}")
+
+    def _sync_code_btn(self):
+        if not hasattr(self, "_code_btn"):
+            return
+        doc = self._doc
+        plan = self._code_links_plan(doc)
+        if plan is None:
+            self._code_btn.setVisible(False)
+            return
+        on = self._code_links_doc is doc and self._code_links is not None
+        self._code_btn.setText(t("cheats.code_links_hide" if on else "cheats.code_links_show"))
+        self._code_btn.setToolTip("" if on else t("cheats.code_links_tip"))
+        self._code_btn.setVisible(True)
+
+    def _auto_code_links(self, doc):
+        """A game that asked for the links from its code before gets them again, without a word. Once per
+        document."""
+        if doc is None or getattr(self, "_code_links_offered_doc", None) is doc:
+            return
+        self._code_links_offered_doc = doc
+        plan = self._code_links_plan(doc)
+        if plan is not None and self._code_links_answer(plan[1]) == "yes":
+            self._load_code_links(doc, plan[0], quiet=True)
+        self._sync_code_btn()
+
+    def _toggle_code_links(self):
+        doc = self._doc
+        plan = self._code_links_plan(doc)
+        if plan is None:
+            self._sync_code_btn()
+            return
+        self._reset_idle_save_timer()
+        if self._code_links_doc is doc and self._code_links is not None:
+            self._store_code_links_answer(plan[1], False)
+            self._code_links, self._code_links_doc = None, None
+            if getattr(self, "_rows_memo", None) is not None:
+                self._rows_memo[2].clear()
+            self._sync_code_btn()
+            self._render_page()
+            return
+        self._store_code_links_answer(plan[1], True)
+        self._load_code_links(doc, plan[0], quiet=False)
+
+    def _load_code_links(self, doc, source, quiet: bool):
+        if isinstance(source, tuple) and source and source[0] == "renpy":
+            from core.engines.renpy_code import cached_code
+            code = cached_code(source[1])
+            if code is not None:
+                self._code_links_arrived(doc, {"renpy": code} if code else {}, quiet)
+                return
+            self._code_btn.setEnabled(False)
+            worker = _GameLinksWorker(source[1], self, reader=_read_renpy_code)
+            self._names_workers.append(worker)
+            worker.done.connect(lambda links, d=doc, q=quiet: self._code_links_arrived(d, links, q))
+            worker.finished.connect(lambda w=worker: self._names_worker_gone(w))
+            worker.start()
+            return
+        from core.engines.rpgmaker_names import cached_game_links
+        links = cached_game_links(source)
+        if links is not None:
+            self._code_links_arrived(doc, links, quiet)
+            return
+        self._code_btn.setEnabled(False)
+        worker = _GameLinksWorker(source, self)
+        self._names_workers.append(worker)
+        worker.done.connect(lambda links, d=doc, q=quiet: self._code_links_arrived(d, links, q))
+        worker.finished.connect(lambda w=worker: self._names_worker_gone(w))
+        worker.start()
+
+    def _code_links_arrived(self, doc, links, quiet: bool):
+        self._code_btn.setEnabled(True)
+        if doc is not self._doc:
+            return
+        if not links:
+            self._sync_code_btn()
+            if not quiet:
+                from ui.modal_helpers import information_window_modal
+                information_window_modal(self, t("cheats.code_links_title"), t("cheats.code_links_none"))
+            return
+        self._code_links, self._code_links_doc = links, doc
+        if getattr(self, "_rows_memo", None) is not None:
+            self._rows_memo[2].clear()      # (which list a table counts: the code may say it now)
+        self._sync_code_btn()
+        self._render_page()
+
+    def _row_of_thing(self, thing):
+        """The row of the switch, variable or bag thing *thing* ((table, id)) in this save, or None."""
+        doc = self._doc
+        if getattr(self, "_things_doc", None) is not doc:
+            from core.engines.rpgmaker_names import thing_of
+            index = {}
+            family = self._names_family(doc)
+            for fld in getattr(doc, "fields", None) or []:
+                hit = thing_of(fld.label, family)
+                if hit is not None and hit not in index:
+                    index[hit] = fld
+            self._things_index, self._things_doc = index, doc
+        return self._things_index.get(tuple(thing))
+
+    # ── Ren'Py: lists of [item, count] rows, and the tables counting the same items ─────────────────────────
+    #
+    # A game may keep what is carried as store.inventory, rows of [the game's object for the item, count], and an item
+    # is in no row until it is first picked up. store.inv_dict counts the same items by id, but the game only
+    # BUILDS it from the inventory (when cooking): a change there is undone, an entry added there adds nothing. So
+    # a table counting the items of such a list leads to the list - the item's row when there is one, the list's
+    # picker otherwise - and the game's code, when read (optional, _toggle_code_links), says it is rebuilt.
+
+    @staticmethod
+    def _is_renpy(doc) -> bool:
+        return (getattr(doc, "engine", "") or "") == "Ren'Py" or (getattr(doc, "format_name", "") or "") == "Ren'Py"
+
+    def _renpy_game_dir(self, doc) -> str:
+        memo = getattr(self, "_renpy_dir_memo", None)
+        if memo is not None and memo[0] is doc:
+            return memo[1]
+        from core.engines.renpy_code import game_dir_of
+        found = ""
+        try:
+            exe = getattr(self._entry, "exe_path", "") if self._entry else ""
+            found = game_dir_of(exe) if exe else ""
+            if not found:
+                found = game_dir_of(getattr(doc, "path", "") or "")
+        except Exception:
+            found = ""
+        self._renpy_dir_memo = (doc, found)
+        return found
+
+    def _item_lists(self) -> list:
+        doc = self._doc
+        memo = getattr(self, "_rows_memo", None)
+        if memo is None or memo[0] is not doc:
+            lists = []
+            if doc is not None and not getattr(doc, "read_only", False) and self._is_renpy(doc):
+                try:
+                    lists = doc.item_lists()
+                except Exception:
+                    lists = []
+            memo = self._rows_memo = (doc, lists, {})
+        return memo[1]
+
+    def _renpy_facts_of(self, f) -> list:
+        links = self._code_links if self._code_links_doc is self._doc else None
+        if not links or "renpy" not in links:
+            return []
+        from core.engines.renpy_code import facts_for
+        try:
+            return facts_for(f.label, links["renpy"])
+        except Exception:
+            return []
+
+    def _tally_of(self, f):
+        """When *f* counts one item of a list of rows (store.inv_dict.c28 of store.inventory): {"list": that
+        list's item_lists entry, "key": the item's key, "choice": the item when the list can take it, "count":
+        the label its count is listed under when the list has it}; else None."""
+        lists = self._item_lists()
+        if not lists or f.kind not in ("int", "float") or "." not in f.label:
+            return None
+        parent, key = f.label.rsplit(".", 1)
+        cache = self._rows_memo[2]
+        if parent not in cache:
+            kids = cache.get(None)
+            if kids is None:            # (every table's keys, in one pass over the save: it has 100 000 values)
+                kids = cache[None] = {}
+                for x in self._doc.fields:
+                    if "." in x.label:
+                        up, k = x.label.rsplit(".", 1)
+                        kids.setdefault(up, []).append(k)
+            siblings = kids.get(parent, [])
+            facts = self._renpy_facts_of(f)
+            built_from = next((fa["from"] for fa in facts if fa["rel"] == "derived"), "")
+            found = None
+            for info in lists:
+                if info["label"] == parent:
+                    continue
+                if built_from and info["label"] != f"store.{built_from}":
+                    continue
+                ids = set(info["held"]) | {c["key"] for c in info["choices"]}
+                hits = sum(1 for k in siblings if k in ids)
+                if siblings and (built_from or hits >= max(2, 0.6 * len(siblings))):
+                    found = info
+                    break
+            cache[parent] = (found, self._doc.row_counts(found["box"]) if found else {})
+        found, counts = cache[parent]
+        if found is None:
+            return None
+        choice = next((c for c in found["choices"] if c["key"] == key), None)
+        if choice is None and key not in counts:
+            return None
+        return {"list": found, "key": key, "choice": choice, "count": counts.get(key)}
+
+    def _add_rows_links(self, menu, f):
+        """The part of the link menu for a table counting a list's items (see above): what the game's code says
+        about it, when read, and the item's own row in the list - or a way to add it there."""
+        facts = self._renpy_facts_of(f)
+        tally = self._tally_of(f)
+        shown = False
+        for fa in facts:
+            if fa["rel"] == "derived":
+                text = t("cheats.code_rebuilt", var=fa["var"], src=fa["from"], where=fa["where"])
+            else:
+                text = t("cheats.code_reads", var=fa["var"], item=fa["key"], where=fa["where"])
+            menu.addAction(text).setEnabled(False)
+            shown = True
+        if tally is None:
+            return shown
+        label = tally["list"]["label"]
+        if not facts:
+            menu.addAction(t("cheats.tally_title", list=label)).setEnabled(False)
+        menu.addSeparator()
+        name = tally["choice"]["name"] if tally["choice"] else tally["key"]
+        target = None
+        if tally["count"]:
+            target = next((x for x in self._doc.fields if x.label == tally["count"]), None)
+        if target is not None:
+            act = menu.addAction(f"{t('cheats.tally_in_list', list=label, name=name)}   =   "
+                                 f"{self._pending.get(target.path, target.value)}")
+            act.triggered.connect(lambda _=False, tgt=target, src=f: self._goto_field(tgt, src))
+        elif tally["choice"] is not None and not self._rows_pending(tally["list"], tally["key"]):
+            act = menu.addAction(f"{t('cheats.tally_not_in_list', list=label, name=name)}   —   "
+                                 f"{t('cheats.tally_add')}")
+            act.triggered.connect(lambda _=False, box=tally["list"]["box"], k=tally["key"]:
+                                  self._open_rows_picker(box, k))
+        else:
+            act = menu.addAction(t("cheats.tally_pending" if tally["choice"] is not None else "cheats.tally_absent",
+                                   list=label, name=name))
+            act.setEnabled(False)
+        return True
+
+    def _rows_pending(self, info, key) -> bool:
+        return any(a.get("rows") == info["box"] and str(a.get("key")) == str(key) for a in self._pending_adds)
+
+    def _sync_rows_btn(self):
+        if hasattr(self, "_rows_btn"):
+            self._rows_btn.setVisible(bool(self._item_lists()))
+
+    def _open_rows_picker(self, start_box=None, start_key: str = ""):
+        """Put in a list of [item, count] rows (Ren'Py: store.inventory) an item it does not have yet, picked by
+        name among the game's own objects (core.engines.renpy.RenpySave.item_lists). Written on Apply."""
+        lists = self._item_lists()
+        if not lists:
+            return
+        self._reset_idle_save_timer()
+        from PySide6.QtWidgets import QListWidget, QListWidgetItem
+        dlg = QDialog(self)
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setWindowTitle(t("cheats.rows_title"))
+        outer = QVBoxLayout(dlg)
+        outer.setContentsMargins(20, 18, 20, 16)
+        outer.setSpacing(10)
+        kind = QComboBox()
+        for info in lists:
+            kind.addItem(t("cheats.rows_list", list=info["label"], n=len(info["held"])), info["box"])
+        if start_box is not None and kind.findData(start_box) >= 0:
+            kind.setCurrentIndex(kind.findData(start_box))
+        outer.addWidget(kind)
+        note = QLabel(t("cheats.rows_note"))
+        note.setWordWrap(True)
+        note.setObjectName("cheats_holding")
+        outer.addWidget(note)
+        search = QLineEdit()
+        search.setPlaceholderText(t("cheats.bag_filter"))
+        search.setClearButtonEnabled(True)
+        outer.addWidget(search)
+        listing = QListWidget()
+        listing.setMinimumSize(scaled(380, self), scaled(320, self))
+        outer.addWidget(listing, 1)
+        empty = QLabel(t("cheats.bag_none_left"))
+        empty.setObjectName("cheats_holding")
+        empty.setVisible(False)
+        outer.addWidget(empty)
+        qty_row = QHBoxLayout()
+        qty_row.addWidget(QLabel(t("cheats.bag_qty")))
+        qty = QSpinBox()
+        qty.setRange(1, 9999)
+        qty.setValue(1)
+        qty_row.addWidget(qty)
+        qty_row.addStretch(1)
+        outer.addLayout(qty_row)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        cancel = QPushButton(t("common.cancel"))
+        cancel.clicked.connect(dlg.reject)
+        ok = QPushButton(t("cheats.bag_add_ok"))
+        ok.setDefault(True)
+        ok.setEnabled(False)
+        ok.clicked.connect(dlg.accept)
+        btns.addWidget(cancel)
+        btns.addWidget(ok)
+        outer.addLayout(btns)
+
+        def fill():
+            box = kind.currentData()
+            info = next((d for d in lists if d["box"] == box), None)
+            listing.clear()
+            q = search.text().strip().casefold()
+            shown = 0
+            for c in (info["choices"] if info else []):
+                if c["key"] in info["held"] or self._rows_pending(info, c["key"]):
+                    continue
+                text = f"{c['name']}   (#{c['id']})   ·   {c['cls']}" if c["id"] else f"{c['name']}   ·   {c['cls']}"
+                if q and q not in text.casefold():
+                    continue
+                it = QListWidgetItem(text)
+                it.setData(Qt.ItemDataRole.UserRole, c)
+                it.setToolTip(c.get("global", ""))
+                listing.addItem(it)
+                shown += 1
+                if start_key and c["key"] == start_key and listing.currentItem() is None:
+                    listing.setCurrentItem(it)
+            empty.setVisible(shown == 0 and not q)
+            ok.setEnabled(listing.currentItem() is not None)
+
+        kind.currentIndexChanged.connect(lambda _i: fill())
+        search.textChanged.connect(lambda _t: fill())
+        listing.currentItemChanged.connect(lambda cur, _prev: ok.setEnabled(cur is not None))
+        listing.itemDoubleClicked.connect(lambda _it: dlg.accept())
+        fill()
+        if dlg.exec() != QDialog.DialogCode.Accepted or listing.currentItem() is None:
+            return
+        c = listing.currentItem().data(Qt.ItemDataRole.UserRole)
+        self._pending_adds.append({"rows": kind.currentData(), "bag": "", "box": None, "ref": c["ref"],
+                                   "key": c["key"], "value": int(qty.value()),
+                                   "show": f"{c['name']} ×{int(qty.value())}"})
+        self._sync_bag_btn()
+
+    @staticmethod
+    def _names_family(doc) -> str:
+        """Which game data can name this save's values: "json" for MV/MZ,
+        "marshal" for XP/VX/Ace, "lcf" for 2000/2003, "" when the reader does not say."""
+        fmt = getattr(doc, "_fmt", None)
+        try:
+            from core.save_editor.json_format import JsonFormat
+            from core.save_editor.lcf_format import LcfFormat
+            from core.save_editor.rubymarshal_format import RubyMarshalFormat
+        except Exception:
+            return ""
+        if isinstance(fmt, LcfFormat):
+            return "lcf"
+        if isinstance(fmt, RubyMarshalFormat):
+            return "marshal"
+        if isinstance(fmt, JsonFormat):
+            return "json"
+        return ""
+
+    def _names_plan_for(self, doc):
+        """``(source, game root)`` of the file that names *doc*'s switches and
+        variables, or None. Worked out once per document: a handful of file
+        checks, but asked about on every visit."""
+        memo = self._names_plan
+        if memo is not None and memo[0] is doc:
+            return memo[1]
+        plan = None
+        if doc is not None and not getattr(doc, "_registry", ""):
+            try:
+                from core.engines import rpgmaker_names as rn
+                if rn.has_named_rows(doc.fields, self._names_family(doc)):
+                    source = rn.find_names_source(
+                        self._game_dir(), doc.path, self._names_family(doc))
+                    if source is not None:
+                        plan = (source, rn.game_root(source))
+            except Exception as e:
+                logger.debug(f"Save editor: no names for this save's values: {e}")
+        self._names_plan = (doc, plan)
+        return plan
+
+    @staticmethod
+    def _names_answer(root) -> str:
+        """"yes", "no", or "" when this game was never asked."""
+        try:
+            from core.save_editor.crypt.game_keys import stored_value
+            return stored_value(_NAMES_KIND, root, _NAMES_ANSWER)
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _store_names_answer(root, yes: bool):
+        try:
+            from core.save_editor.crypt.game_keys import store_value
+            store_value(_NAMES_KIND, root, _NAMES_ANSWER, "yes" if yes else "no")
+        except Exception as e:
+            logger.debug(f"Save editor: could not remember the names answer: {e}")
+
+    def _names_from_memory(self, doc):
+        """Put on names already read, before *doc* is first drawn.
+
+        For a game that said yes and whose data is still in memory — another
+        save of it, or this one reopened after the game rewrote it — so its
+        rows do not flash up as bare numbers first."""
+        plan = self._names_plan_for(doc)
+        if plan is None or not self._names_wanted(plan):
+            return
+        from core.engines.rpgmaker_names import cached_names, names_for_fields
+        raw = cached_names(plan[0])
+        labels = names_for_fields(doc.fields, raw, self._names_family(doc)) if raw else {}
+        if labels:
+            self._names, self._names_doc, self._names_raw = labels, doc, raw
+            self._names_offered_doc = doc
+        self._auto_code_links(doc)
+
+    def _names_wanted(self, plan) -> bool:
+        """Whether the names go on without a question: the game said yes, or it was never asked and its names
+        sit in a plain data file (System.json, System.rvdata2...) - read as it is, nothing to decode, so
+        nothing to ask. Only names packed in the game's encrypted archive are asked about first."""
+        answer = self._names_answer(plan[1])
+        if answer:
+            return answer == "yes"
+        from core.engines.rpgmaker_names import needs_decoding
+        return not needs_decoding(plan[0])
+
+    def _maybe_offer_names(self, doc):
+        """Name this RPG Maker save's switches and variables.
+
+        The save itself never has them - it keeps every switch and variable
+        by number only - so they come from the game's data. In a plain file
+        they are simply read. Packed in the game's encrypted archive, decoding
+        it is asked first, once per GAME, and remembered against it: yes
+        reads the names silently from then on, no leaves the numbers and
+        offers the button to change one's mind. Hiding them (the same button)
+        is remembered too. Only ever for the document on screen, once."""
+        if doc is None or doc is not self._doc:
+            return
+        if self._stack.currentIndex() != self.STEP_EDIT:
+            return
+        if self._names_doc is doc or self._names_offered_doc is doc:
+            return
+        plan = self._names_plan_for(doc)
+        if plan is None:
+            if self._is_renpy(doc):
+                self._auto_code_links(doc)          # (no names to offer; the scripts' links, when asked before)
+                self._sync_bag_btn()
+            return
+        source, root = plan
+        # Before the question: it runs its own event loop, and whatever lands
+        # in it (the sidebar notice, a reopen) must not ask a second time.
+        self._names_offered_doc = doc
+        self._auto_code_links(doc)
+        answer = self._names_answer(root)
+        if answer == "no":
+            self._sync_names_btn()
+            return
+        from core.engines.rpgmaker_names import needs_decoding
+        if not answer and not needs_decoding(source):
+            self._load_names(doc, source, quiet=True)       # (a plain file: nothing to decode, nothing to ask)
+            return
+        if answer != "yes":
+            yes = self._ask_names(source)
+            self._store_names_answer(root, yes)
+            if doc is not self._doc:
+                return               # the page moved on while the question was up
+            if not yes:
+                self._sync_names_btn()
+                return
+        self._load_names(doc, source, quiet=(answer == "yes"))
+
+    def _ask_names(self, source) -> bool:
+        from PySide6.QtWidgets import QMessageBox
+        from ui.modal_helpers import question_window_modal
+        # (only ever for names packed in the encrypted archive: see _maybe_offer_names)
+        text = t("cheats.names_ask_archive", file=Path(source[1]).name)
+        reply = question_window_modal(
+            self, t("cheats.names_title"), text,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+            button_texts={QMessageBox.StandardButton.Yes: t("cheats.names_yes"),
+                          QMessageBox.StandardButton.No: t("cheats.names_no")})
+        return reply == QMessageBox.StandardButton.Yes
+
+    def _load_names(self, doc, source, quiet: bool):
+        """Read the names for *doc* — off the GUI thread unless they are
+        already in memory — and show them. *quiet*: say nothing if there turn
+        out to be none, for a read nobody asked for just now."""
+        from core.engines.rpgmaker_names import cached_names
+        raw = cached_names(source)
+        if raw is not None:
+            self._names_arrived(doc, raw, quiet)
+            return
+        worker = _NamesWorker(source, self)
+        self._names_workers.append(worker)
+        worker.done.connect(
+            lambda names, d=doc, q=quiet: self._names_arrived(d, names, q))
+        # Released on QThread.finished, not on done: done is emitted from
+        # inside run(), and deleting a thread still returning from it aborts.
+        worker.finished.connect(lambda w=worker: self._names_worker_gone(w))
+        worker.start()
+
+    def _names_worker_gone(self, worker):
+        try:
+            self._names_workers.remove(worker)
+        except ValueError:
+            pass
+        worker.deleteLater()
+
+    def _names_arrived(self, doc, raw, quiet: bool):
+        if doc is not self._doc:
+            return
+        from core.engines.rpgmaker_names import names_for_fields
+        labels = names_for_fields(doc.fields, raw, self._names_family(doc)) if raw else {}
+        if not labels:
+            self._sync_names_btn()
+            if not quiet:
+                from ui.modal_helpers import information_window_modal
+                information_window_modal(self, t("cheats.names_title"),
+                                         t("cheats.names_none"))
+            return
+        self._names, self._names_doc, self._names_raw = labels, doc, raw
+        self._sync_names_btn()
+        self._render_page()
+
+    def _sync_names_btn(self):
+        """The show/hide button: there when names are on screen (to hide
+        them) or this game said no (to take it back); gone otherwise."""
+        self._sync_bag_btn()
+        self._sync_code_btn()
+        doc = self._doc
+        plan = self._names_plan_for(doc) if doc is not None else None
+        if plan is not None and self._names_doc is doc and self._names:
+            self._names_btn.setText(t("cheats.names_hide"))
+            self._names_btn.setToolTip("")
+            self._names_btn.setVisible(True)
+            return
+        if plan is not None and self._names_answer(plan[1]) == "no":
+            from core.engines.rpgmaker_names import needs_decoding
+            self._names_btn.setText(t("cheats.names_show"))
+            self._names_btn.setToolTip(t(
+                "cheats.names_show_tip_archive" if needs_decoding(plan[0])
+                else "cheats.names_show_tip"))
+            self._names_btn.setVisible(True)
+            return
+        self._names_btn.setVisible(False)
+
+    # ── the party's bag: things it does not carry yet ─────────────────────────
+    #
+    # An RPG Maker save keeps the party's items, weapons and armors as a table of id -> how many. A thing the
+    # party has never had is simply not in it, so the editor has no row to change: it is ADDED, by the name the
+    # game's database gives it (core.engines.rpgmaker_names), and written on Apply with every other edit. Only
+    # here: a Ren'Py inventory, say, keeps a whole object per item, which a new count alone would not make.
+
+    _BAG_TABLES = (("items", "cheats.bag_items"), ("weapons", "cheats.bag_weapons"), ("armors", "cheats.bag_armors"))
+
+    def _bag_container(self, doc, table: str):
+        """The path of the party's *table* in *doc*, whichever RPG Maker laid it out (see bag_tails), or None."""
+        from core.engines.rpgmaker_names import bag_tails
+        for tail in bag_tails(self._names_family(doc), table):
+            cont = doc.find_container(tail)
+            if cont is not None:
+                return cont
+        return None
+
+    def _bag_names(self, doc) -> dict:
+        """{table: {id: name}} for the bag tables this save has and the game names; {} when there are none."""
+        if doc is None or getattr(doc, "read_only", False) or self._names_doc is not doc or not self._names:
+            return {}
+        plan = self._names_plan_for(doc)
+        if plan is None:
+            return {}
+        from core.engines.rpgmaker_names import cached_names
+        raw = cached_names(plan[0]) or {}
+        out = {}
+        for table, _key in self._BAG_TABLES:
+            if raw.get(table) and self._bag_container(doc, table) is not None:
+                out[table] = raw[table]
+        return out
+
+    def _sync_bag_btn(self):
+        if not hasattr(self, "_bag_btn"):
+            return
+        self._bag_btn.setVisible(bool(self._bag_names(self._doc)))
+        self._sync_rows_btn()
+        if hasattr(self, "_slots_btn"):
+            self._slots_btn.setVisible(bool(self._slot_tables(self._doc)))
+        adds = getattr(self, "_pending_adds", [])
+        if adds:
+            listed = ", ".join(a["show"] for a in adds)
+            self._bag_pending_lbl.setText(t("cheats.bag_pending", list=listed))
+        self._bag_pending_row.setVisible(bool(adds))
+
+    def _clear_bag_adds(self):
+        self._pending_adds = []
+        self._sync_bag_btn()
+
+    _SLOT_TABLES = (("switches", "cheats.slots_switches"), ("variables", "cheats.slots_variables"))
+
+    def _slot_tables(self, doc) -> dict:
+        """{"switches" | "variables": (where the list is, {id: name})} for the RPG Maker save *doc*, with the game's
+        names read; {} otherwise. Only the ids the game names (its System file's list): the engine sets no other."""
+        if doc is None or getattr(doc, "read_only", False) or self._names_doc is not doc or not self._names:
+            return {}
+        plan = self._names_plan_for(doc)
+        if plan is None:
+            return {}
+        memo = getattr(self, "_slots_memo", None)
+        if memo is not None and memo[0] is doc:
+            return memo[1]
+        from core.engines.rpgmaker_names import cached_names, slot_tails
+        raw = cached_names(plan[0]) or {}
+        out = {}
+        for table, _key in self._SLOT_TABLES:
+            if not raw.get(table):
+                continue
+            for tail in slot_tails(self._names_family(doc), table):
+                cont = doc.find_list(tail)
+                if cont is not None:
+                    out[table] = (cont, raw[table])
+                    break
+        self._slots_memo = (doc, out)
+        return out
+
+    def _slot_set(self, doc, table) -> set:
+        """The ids of *table* that have a value in the save, or are about to."""
+        from core.engines.rpgmaker_names import thing_of
+        have = set()
+        family = self._names_family(doc)
+        for f in doc.fields:
+            hit = thing_of(f.label, family)
+            if hit is not None and hit[0] == table:
+                have.add(int(hit[1]))
+        have |= {int(a["key"]) for a in self._pending_adds if a.get("slot_table") == table}
+        return have
+
+    def _open_slot_picker(self, start_table: str = "", start_filter: str = ""):
+        """Give a value to a switch or variable this save has none for (the game never set it): picked by its name
+        in the game, or by its number. Proved and written on Apply (SaveDocument.fill_slot)."""
+        doc = self._doc
+        tables = self._slot_tables(doc)
+        if not tables:
+            return
+        self._reset_idle_save_timer()
+        from PySide6.QtWidgets import QListWidget, QListWidgetItem
+        dlg = QDialog(self)
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setWindowTitle(t("cheats.slots_title"))
+        outer = QVBoxLayout(dlg)
+        outer.setContentsMargins(20, 18, 20, 16)
+        outer.setSpacing(10)
+        kind = QComboBox()
+        for table, key in self._SLOT_TABLES:
+            if table in tables:
+                kind.addItem(t(key), table)
+        if start_table and kind.findData(start_table) >= 0:
+            kind.setCurrentIndex(kind.findData(start_table))
+        outer.addWidget(kind)
+        note = QLabel(t("cheats.slots_note"))
+        note.setWordWrap(True)
+        note.setObjectName("cheats_holding")
+        outer.addWidget(note)
+        search = QLineEdit()
+        search.setPlaceholderText(t("cheats.slots_filter"))
+        search.setClearButtonEnabled(True)
+        outer.addWidget(search)
+        if start_filter:
+            search.setText(start_filter)
+        listing = QListWidget()
+        listing.setMinimumSize(scaled(380, self), scaled(300, self))
+        outer.addWidget(listing, 1)
+        empty = QLabel(t("cheats.slots_none_left"))
+        empty.setObjectName("cheats_holding")
+        empty.setVisible(False)
+        outer.addWidget(empty)
+        value_row = QHBoxLayout()
+        value_lbl = QLabel(t("cheats.slots_value"))
+        value_row.addWidget(value_lbl)
+        number = QSpinBox()
+        number.setRange(-99_999_999, 99_999_999)       # (the editors' own bounds for a variable)
+        number.setValue(1)
+        value_row.addWidget(number)
+        on_lbl = QLabel(t("cheats.slots_on"))
+        value_row.addWidget(on_lbl)
+        value_row.addStretch(1)
+        outer.addLayout(value_row)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        cancel = QPushButton(t("common.cancel"))
+        cancel.clicked.connect(dlg.reject)
+        ok = QPushButton(t("cheats.slots_ok"))
+        ok.setDefault(True)
+        ok.setEnabled(False)
+        ok.clicked.connect(dlg.accept)
+        btns.addWidget(cancel)
+        btns.addWidget(ok)
+        outer.addLayout(btns)
+
+        def fill():
+            table = kind.currentData()
+            is_var = table == "variables"
+            number.setVisible(is_var)
+            on_lbl.setVisible(not is_var)
+            listing.clear()
+            q = search.text().strip().casefold().lstrip("#")
+            names = tables[table][1] if table in tables else {}
+            have = self._slot_set(doc, table)
+            shown = 0
+            for ident, name in sorted(names.items()):
+                if ident in have:
+                    continue
+                text = f"#{ident}   {name}" if name else f"#{ident}"
+                if q and q not in text.casefold() and q != str(ident):
+                    continue
+                it = QListWidgetItem(text)
+                it.setData(Qt.ItemDataRole.UserRole, (ident, name))
+                listing.addItem(it)
+                shown += 1
+                if q.isdigit() and int(q) == ident:
+                    listing.setCurrentItem(it)          # (asked by its number: that one, not one containing it)
+            if listing.count() == 1:
+                listing.setCurrentRow(0)
+            empty.setVisible(shown == 0 and not q)
+            ok.setEnabled(listing.currentItem() is not None)
+
+        kind.currentIndexChanged.connect(lambda _i: fill())
+        search.textChanged.connect(lambda _t: fill())
+        listing.currentItemChanged.connect(lambda cur, _prev: ok.setEnabled(cur is not None))
+        listing.itemDoubleClicked.connect(lambda _it: dlg.accept())
+        fill()
+        if dlg.exec() != QDialog.DialogCode.Accepted or listing.currentItem() is None:
+            return
+        table = kind.currentData()
+        ident, name = listing.currentItem().data(Qt.ItemDataRole.UserRole)
+        value = int(number.value()) if table == "variables" else True
+        what = name or t(f"cheats.thing_{table}", id=ident)
+        shown_value = value if table == "variables" else t("cheats.slots_on_short")
+        self._pending_adds.append({"slot": tables[table][0], "slot_table": table, "bag": "", "box": None,
+                                   "key": int(ident), "value": value, "show": f"{what} = {shown_value}"})
+        self._sync_bag_btn()
+
+    def _open_bag_picker(self, start_table: str = "", start_filter: str = ""):
+        doc = self._doc
+        tables = self._bag_names(doc)
+        if not tables:
+            return
+        self._reset_idle_save_timer()
+        from PySide6.QtWidgets import QListWidget, QListWidgetItem
+        dlg = QDialog(self)
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setWindowTitle(t("cheats.bag_title"))
+        outer = QVBoxLayout(dlg)
+        outer.setContentsMargins(20, 18, 20, 16)
+        outer.setSpacing(10)
+        kind = QComboBox()
+        for table, key in self._BAG_TABLES:
+            if table in tables:
+                kind.addItem(t(key), table)
+        if start_table and kind.findData(start_table) >= 0:
+            kind.setCurrentIndex(kind.findData(start_table))
+        outer.addWidget(kind)
+        search = QLineEdit()
+        search.setPlaceholderText(t("cheats.bag_filter"))
+        search.setClearButtonEnabled(True)
+        outer.addWidget(search)
+        if start_filter:
+            search.setText(start_filter)
+        listing = QListWidget()
+        listing.setMinimumSize(scaled(360, self), scaled(320, self))
+        outer.addWidget(listing, 1)
+        empty = QLabel(t("cheats.bag_none_left"))
+        empty.setObjectName("cheats_holding")
+        empty.setVisible(False)
+        outer.addWidget(empty)
+        qty_row = QHBoxLayout()
+        qty_row.addWidget(QLabel(t("cheats.bag_qty")))
+        qty = QSpinBox()
+        qty.setRange(1, 99)             # (the engines' own most of one thing: maxItems / max_item_number)
+        qty.setValue(1)
+        qty_row.addWidget(qty)
+        qty_row.addStretch(1)
+        outer.addLayout(qty_row)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        cancel = QPushButton(t("common.cancel"))
+        cancel.clicked.connect(dlg.reject)
+        ok = QPushButton(t("cheats.bag_add_ok"))
+        ok.setDefault(True)
+        ok.setEnabled(False)
+        ok.clicked.connect(dlg.accept)
+        btns.addWidget(cancel)
+        btns.addWidget(ok)
+        outer.addLayout(btns)
+
+        def held(table) -> set:
+            """The ids already in the bag, or about to be."""
+            cont = self._bag_container(doc, table)
+            # (by the label's last step: a Ruby path ends in the pair's index, not the thing's id)
+            have = {f.label.rsplit(".", 1)[-1] for f in doc.fields if cont is not None and f.path[:-1] == cont}
+            have |= {str(a["key"]) for a in self._pending_adds if a.get("bag") == table}
+            return have
+
+        def fill():
+            table = kind.currentData()
+            listing.clear()
+            q = search.text().strip().casefold()
+            have = held(table)
+            shown = 0
+            for item_id, name in sorted(tables.get(table, {}).items()):
+                if str(item_id) in have or (q and q not in name.casefold()):
+                    continue
+                it = QListWidgetItem(f"{name}   (#{item_id})")
+                it.setData(Qt.ItemDataRole.UserRole, (item_id, name))
+                listing.addItem(it)
+                shown += 1
+            empty.setVisible(shown == 0 and not q)
+            ok.setEnabled(listing.currentItem() is not None)
+
+        kind.currentIndexChanged.connect(lambda _i: fill())
+        search.textChanged.connect(lambda _t: fill())
+        listing.currentItemChanged.connect(lambda cur, _prev: ok.setEnabled(cur is not None))
+        listing.itemDoubleClicked.connect(lambda _it: dlg.accept())
+        fill()
+        if dlg.exec() != QDialog.DialogCode.Accepted or listing.currentItem() is None:
+            return
+        item_id, name = listing.currentItem().data(Qt.ItemDataRole.UserRole)
+        self._pending_adds.append({"bag": kind.currentData(), "box": None, "key": item_id,
+                                   "value": int(qty.value()), "show": f"{name} ×{int(qty.value())}"})
+        self._sync_bag_btn()
+
+    def _table_of(self, f):
+        """SaveDocument.table_at for *f*, worked out once per table and document (a page lists many of one)."""
+        doc = self._doc
+        if doc is None or getattr(doc, "read_only", False):
+            return None
+        memo = getattr(self, "_table_memo", None)
+        if memo is None or memo[0] is not doc:
+            memo = self._table_memo = (doc, {})
+        parent = f.path[:-1] if len(f.path) > 1 else f.path
+        if len(f.path) > 1 and parent in memo[1]:
+            return memo[1][parent]
+        info = doc.table_at(f.path)
+        if len(f.path) > 1:
+            memo[1][parent] = info
+        return info
+
+    def _add_entry_button(self, f):
+        info = self._table_of(f)
+        if info is None:
+            return None
+        from core.engines.rpgmaker_names import _BAG_RE
+        bag = _BAG_RE.search(f.label)
+        bag_table = ""
+        if bag:
+            memo = getattr(self, "_bag_memo", None)
+            state = (self._doc, self._names_doc, len(self._names))
+            if memo is None or memo[0] != state:
+                memo = self._bag_memo = (state, self._bag_names(self._doc))
+            bag_table = bag.group(1) if bag.group(1) in memo[1] else ""
+        btn = QPushButton("+")
+        btn.setObjectName("cheats_hold_btn")
+        btn.setFixedSize(scaled(24, self), scaled(24, self))
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip(t("cheats.bag_add_tip") if bag_table else t("cheats.add_entry_tip"))
+        tally = self._tally_of(f) if not bag_table else None
+        if tally is not None:
+            # (a table counting a list's items: what the game keeps is the list - the item goes there)
+            btn.setToolTip(t("cheats.tally_add_tip", list=tally["list"]["label"]))
+            btn.clicked.connect(lambda _c=False, box=tally["list"]["box"]: self._open_rows_picker(box))
+        elif bag_table:
+            btn.clicked.connect(lambda _c=False, tb=bag_table: self._open_bag_picker(tb))
+        else:
+            btn.clicked.connect(lambda _c=False, fld=f, inf=info: self._open_add_entry(fld, inf))
+        return btn
+
+    @staticmethod
+    def _table_label(f, info) -> str:
+        """The table's own name: the value's label without its last step (its key, or its place in the list)."""
+        label = f.label
+        if info["key"] == "index" and label.endswith("]") and "[" in label:
+            return label[:label.rindex("[")]
+        return label.rsplit(".", 1)[0] if "." in label else label
+
+    def _open_add_entry(self, f, info):
+        """One more entry in the table *f* sits in: a key (a name, or a number) and a value of the kind the table
+        holds, or just a value at the end of a list. Written on Apply, proved first (SaveDocument.add_entry)."""
+        doc = self._doc
+        if doc is None:
+            return
+        self._reset_idle_save_timer()
+        table = self._table_label(f, info)
+        dlg = QDialog(self)
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setWindowTitle(t("cheats.add_entry_title"))
+        outer = QVBoxLayout(dlg)
+        outer.setContentsMargins(20, 18, 20, 16)
+        outer.setSpacing(10)
+        where = QLabel(t("cheats.add_entry_where", table=table))
+        where.setWordWrap(True)
+        where.setMinimumWidth(scaled(360, self))
+        outer.addWidget(where)
+        key_edit = key_spin = None
+        if info["key"] == "str":
+            outer.addWidget(QLabel(t("cheats.add_entry_key")))
+            key_edit = QLineEdit()
+            outer.addWidget(key_edit)
+        elif info["key"] == "int":
+            outer.addWidget(QLabel(t("cheats.add_entry_key")))
+            key_spin = QSpinBox()
+            key_spin.setRange(0, 2_147_483_647)
+            taken = [int(k) for k in info["taken"] if k.lstrip("-").isdigit()]
+            key_spin.setValue(max(taken, default=0) + 1)
+            outer.addWidget(key_spin)
+        else:
+            note = QLabel(t("cheats.add_entry_index"))
+            note.setObjectName("cheats_holding")
+            outer.addWidget(note)
+        outer.addWidget(QLabel(t("cheats.add_entry_value")))
+        kind = info["kind"]
+        if kind == "bool":
+            value_w = QCheckBox()
+            value_w.setChecked(True)
+        elif kind == "int":
+            value_w = QSpinBox()
+            value_w.setRange(-2_147_483_648, 2_147_483_647)
+            value_w.setValue(1)
+        elif kind == "float":
+            value_w = QDoubleSpinBox()
+            value_w.setDecimals(4)
+            value_w.setRange(-1e12, 1e12)
+            value_w.setValue(1.0)
+        else:
+            value_w = QLineEdit()
+        outer.addWidget(value_w)
+        problem = QLabel("")
+        problem.setObjectName("cheats_holding")
+        problem.setWordWrap(True)
+        problem.setVisible(False)
+        outer.addWidget(problem)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        cancel = QPushButton(t("common.cancel"))
+        cancel.clicked.connect(dlg.reject)
+        ok = QPushButton(t("cheats.bag_add_ok"))
+        ok.setDefault(True)
+        btns.addWidget(cancel)
+        btns.addWidget(ok)
+        outer.addLayout(btns)
+
+        queued = {str(a["key"]) for a in self._pending_adds if a.get("box") == info["box"]}
+
+        def key_now():
+            if key_edit is not None:
+                return key_edit.text().strip()
+            if key_spin is not None:
+                return int(key_spin.value())
+            return None
+
+        renpy = getattr(doc, "engine", "") == "Ren'Py"
+
+        def check():
+            k = key_now()
+            msg = ""
+            if info["key"] == "str" and not k:
+                msg = t("cheats.add_entry_need_key")
+            elif renpy and isinstance(k, str) and k.startswith("_"):
+                msg = t("cheats.add_entry_underscore")      # (Ren'Py keeps such names for itself)
+            elif k is not None and (str(k) in info["taken"] or str(k) in queued):
+                msg = t("cheats.add_entry_taken")
+            elif kind == "str" and not value_w.text().strip():
+                msg = t("cheats.add_entry_need_value")
+            problem.setText(msg)
+            problem.setVisible(bool(msg))
+            ok.setEnabled(not msg)
+
+        for sig in ((key_edit.textChanged,) if key_edit is not None else ()) + \
+                ((key_spin.valueChanged,) if key_spin is not None else ()) + \
+                ((value_w.textChanged,) if kind == "str" else ()):
+            sig.connect(lambda *_a: check())
+        ok.clicked.connect(dlg.accept)
+        check()
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        key = key_now()
+        if kind == "bool":
+            value = bool(value_w.isChecked())
+        elif kind == "int":
+            value = int(value_w.value())
+        elif kind == "float":
+            value = float(value_w.value())
+        else:
+            value = value_w.text()
+        shown = f"{table}.{key} = {value}" if key is not None else f"{table} + {value}"
+        self._pending_adds.append({"bag": "", "box": info["box"], "key": key, "value": value, "show": shown})
+        self._sync_bag_btn()
+
+    def _toggle_names(self):
+        doc = self._doc
+        plan = self._names_plan_for(doc) if doc is not None else None
+        if plan is None:
+            self._names_btn.setVisible(False)
+            return
+        source, root = plan
+        self._reset_idle_save_timer()
+        if self._names_doc is doc and self._names:
+            self._store_names_answer(root, False)
+            self._names, self._names_doc = {}, None
+            self._sync_names_btn()
+            self._render_page()
+            return
+        self._store_names_answer(root, True)
+        self._names_offered_doc = doc
+        self._load_names(doc, source, quiet=False)
 
     def _field_row(self, f) -> QWidget:
         row = QFrame()
@@ -2903,9 +4215,26 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
         shown = f.label
         if self._prefix and shown.startswith(self._prefix):
             shown = shown[len(self._prefix):]
-        name = ElidedLabel(shown)
+        # What the game itself calls this switch or variable, beside the
+        # number rather than instead of it: the label stays the identity.
+        # Part of the shown text, so a row too narrow for it still has it
+        # whole in the tooltip ElidedLabel puts up when it shortens one.
+        game_name = self._game_name_of(f)
+        if game_name:
+            shown = f"{shown} — {game_name}"
+        elif f.kind in ("int", "float"):
+            # What a number counts, when the save keeps it under another object (Ren'Py: an inventory slot whose
+            # item is listed elsewhere, see core.save_editor.links): the item, beside the bare path.
+            who = self._who_of(f).split(" · ")[0]
+            if who and who not in f.label:
+                shown = f"{shown} — {who}"
+        # The hover says everything the row is known by, whether or not the row is wide enough to show it: the
+        # whole label, the game's own name for it (RPG Maker), and what it is when the value belongs to a named
+        # thing kept elsewhere (an inventory's count stored under the item's name: core.save_editor.links).
+        # On the row, not the label: a label shows no tip of its own (own_tooltip=False), so the row's comes up.
+        name = ElidedLabel(shown, own_tooltip=False)
         name.setObjectName("cheats_field_name")
-        name.setToolTip(f.label)
+        row.setToolTip(self._row_tooltip(f, game_name))
         line.addWidget(name, 1)
         line.addWidget(self._editor_for(f))
 
@@ -2913,8 +4242,14 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
         # game usually reads one copy and rebuilds the other, and changing the
         # wrong one looks exactly like the editor not working.
         partners = self._links_for(f)
-        if partners:
+        if partners or self._game_links_of(f) or self._tally_of(f) or self._renpy_facts_of(f):
             line.addWidget(self._link_button(f, partners))
+
+        # The table this value sits in, when it can take one more entry (SaveDocument.table_at): a way to add one
+        # beside it - by name from the game's own list for an RPG Maker party's bag, typed in for any other.
+        add_btn = self._add_entry_button(f)
+        if add_btn is not None:
+            line.addWidget(add_btn)
 
         # Open/closed padlock. Marks stay selected; the re-apply loop runs
         # only while THIS game is running (see _watch_hold_game).
@@ -3124,7 +4459,28 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
                 self._hold.start()
             return
         from ui.widgets.busy_overlay import busy_over
+        added = bool(self._pending_adds)
+        done_adds = []
         try:
+            # New things in the party's bag first (_open_bag_picker): adding to a table moves no other value's path.
+            # Each is proved before it is kept (SaveDocument.add_entry): the save must still read back exactly.
+            for add in self._pending_adds:
+                if add.get("rows") is not None:
+                    with busy_over(self, t("common.please_wait")):
+                        self._doc.add_row(add["rows"], add["ref"], add["value"])
+                    done_adds.append(("rows", add["rows"]))
+                    continue
+                if add.get("slot") is not None:
+                    with busy_over(self, t("common.please_wait")):
+                        self._doc.fill_slot(add["slot"], add["key"], add["value"])
+                    done_adds.append(("slot", (add["slot"], add["key"])))
+                    continue
+                cont = add["box"] if add.get("box") is not None else self._bag_container(self._doc, add["bag"])
+                if cont is None:
+                    raise SaveEditorError(f"no {add.get('bag')} table in this save")
+                with busy_over(self, t("common.please_wait")):
+                    self._doc.add_entry(cont, add["key"], add["value"])
+                done_adds.append((cont, add["key"]))
             for path, value in self._pending.items():
                 self._doc.set_value(path, value)
             # Copying the original aside and re-encoding can be a second or
@@ -3132,9 +4488,21 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
             with busy_over(self, t("common.please_wait")):
                 kept = self._doc.save()
         except Exception as e:
+            # Nothing was written: the additions come back out of the document too, so a second Apply starts from
+            # the file as it is.
+            for cont, key in reversed(done_adds):
+                try:
+                    if cont == "rows":
+                        self._doc.remove_row(key)
+                    elif cont == "slot":
+                        self._doc.clear_slot(*key)
+                    else:
+                        self._doc.remove_entry(cont, key)
+                except Exception:
+                    pass
             logger.error(f"Saving edits failed: {e}")
             warning_window_modal(self, t("cheats.title"),
-                                 t("cheats.write_failed", error=str(e)))
+                                 t("cheats.write_failed", error=explain(e)))
             if was_holding and self._hold is not None:
                 self._hold.start()
             return
@@ -3169,6 +4537,10 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
         if running and not (self._hold is not None and self._hold.is_running()):
             warning_window_modal(self, t("cheats.title"),
                                  t("cheats.reload_warning", name=running))
+        if added:
+            # The file now has rows the page has never listed: read it again (and check it again) to show them.
+            self._pending_adds = []
+            QTimer.singleShot(0, self._reload_keeping_holds)
 
     # ── holding values ───────────────────────────────────────────────────────
 
@@ -3412,6 +4784,7 @@ class CheatsPage(PageScrollMixin, QWidget, ThemedMixin):
         self._show_jump_bar()
         self._fill_sort_combo()
         self._save_btn.setText(t("cheats.apply"))
+        self._sync_names_btn()
         self._kept_lbl.setText(t("cheats.kept_copies"))
         self._restore_lbl.setText(t("cheats.kept_copies"))
         self._restore_hint.setText(t("cheats.restore_panel_hint"))

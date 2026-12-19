@@ -171,6 +171,8 @@ def merge_entry_into(keep, absorb, icon_path: str = "") -> dict:
     if icon_path and not keep.icon_path:
         keep.icon_path = icon_path
         keep.cover_focus = absorb.cover_focus or keep.cover_focus
+        keep.cover_focus_wide = getattr(absorb, "cover_focus_wide", "") or keep.cover_focus_wide
+        keep.cover_focus_list = getattr(absorb, "cover_focus_list", "") or keep.cover_focus_list
 
     # the cards this one has absorbed: the provider matches a zip that only it holds by the id in its name
     meta = dict(keep.cloud_metadata or {})

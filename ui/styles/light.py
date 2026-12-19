@@ -1746,6 +1746,12 @@ QPushButton#card_more_btn:hover {
     background: transparent;
 }
 
+#active_game_path {
+    color: #5c5c70;
+    font-size: 11px;
+    background: transparent;
+}
+
 #panel_card {
     background: #ffffff;
     border: 1px solid #e0e0ea;
@@ -2160,6 +2166,7 @@ PALETTE = {
     "text":            "#1a1a2e",
     "text_secondary":  "#1a1a2e",
     "text_muted":      "#2a2a3a",
+    "text_reference":  "#5c5c70",   # a reference beside a name (a path, a folder): set apart from it
     "text_hint":       "#2a2a3a",
     "text_faint":      "#3a3a4a",
     "text_disabled":   "#b0b0c0",

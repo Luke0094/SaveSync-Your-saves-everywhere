@@ -1021,14 +1021,24 @@ class CloudFlowsMixin:
 
         latest = max(backups, key=lambda b: b.created_dt)
         if from_other_machine:
+            # "Keep cloud": the save to put on disk is the CLOUD's - never a safety copy this PC made of its own saves
+            # before a restore (or while a game's identity was unconfirmed), which is the newest row more often than
+            # not and is not on the cloud at all: picked, it undid the very choice ("Keep cloud" put back the local
+            # saves). Among what is on the provider (downloaded from it, or uploaded to it), the other machine's
+            # newest wins; with none from another machine (a copy this PC archived itself), the newest on the provider.
             try:
                 from core.machine import get_machine_id
                 _me = get_machine_id()
-                _theirs = [b for b in backups if b.machine_id and b.machine_id != _me]
-                if _theirs:
-                    latest = max(_theirs, key=lambda b: b.created_dt)
+                _safety = ("pre_restore_safety", "pre_confirmation")
+                _main = [b for b in backups
+                         if not any((b.cloud_metadata or {}).get(k) for k in _safety)] or backups
+                _on_cloud = [b for b in _main
+                             if (getattr(b, "origin", "") or "local") != "local"
+                             or (b.cloud_metadata or {}).get("synced_to")]
+                _theirs = [b for b in _on_cloud if b.machine_id and b.machine_id != _me]
+                latest = max(_theirs or _on_cloud or _main, key=lambda b: b.created_dt)
             except Exception:
-                logger.debug("could not pick the other machine's newest backup", exc_info=True)
+                logger.debug("could not pick the cloud's newest backup", exc_info=True)
 
         # Backup-before-download: restoring writes the downloaded archive
         # OVER the live save folder, so any local-only progress must be
@@ -1395,7 +1405,7 @@ class CloudFlowsMixin:
             return
         self._open_conflict_dialog(entry)
 
-    def _open_conflict_dialog(self, entry):
+    def _open_conflict_dialog(self, entry, user_initiated: bool = False):
         """The local-vs-cloud comparison window, with both versions dated.
 
         Reached from the conflict notification's primary action; also the
@@ -1422,15 +1432,26 @@ class CloudFlowsMixin:
         except (ValueError, TypeError):
             pass
         _owner = None if getattr(getattr(self, "_overlay", None), "_rw_exclusive", False) else self    # (see _open_cloud_verify_dialog)
-        dlg = ConflictDialog(entry.name, local_time, remote_time, _owner)
+        # The notification's menu offers "It's a homonym" for a cloud copy never reconciled with this game: the window
+        # offers it too (it lacked it - fewer choices in the window than in the menu that opened it).
+        _homonym = self._pending_cloud_notification.get(entry.id) == "conflict_unreconciled"
+        dlg = ConflictDialog(entry.name, local_time, remote_time, _owner,
+                             show_homonym=_homonym, user_initiated=user_initiated)
         dlg.resolution.connect(lambda choice: self._handle_conflict_choice(entry, choice))
         # Same in-game backdrop the save-confirmation panel gets: a conflict
         # can appear while a game is running, and the vignette is what makes
         # it read as a decision to make rather than a stray window.
-        try:
-            self._show_blur_for_dialog(dlg)
-        except Exception:
-            logger.debug("Blur backdrop unavailable for conflict dialog", exc_info=True)
+        # Put up once the window is ON SCREEN (the first turn of exec's own loop), as the save-scan panel does: made
+        # before, its raise acted on a window not shown yet, and the game stayed over the dimmed backdrop until the
+        # window was clicked.
+        def _blur():
+            try:
+                if dlg.isVisible():
+                    self._show_blur_for_dialog(dlg)
+            except Exception:
+                logger.debug("Blur backdrop unavailable for conflict dialog", exc_info=True)
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(0, _blur)
         try:
             dlg.exec()
         finally:
@@ -1445,6 +1466,13 @@ class CloudFlowsMixin:
         if choice == "cancel":
             # Closing the comparison without deciding means "later": the
             # notification stays pending so the hotkey can bring it back.
+            return
+        if choice == "homonym":
+            # From the comparison window: the same as the notification's "It's a homonym" - the cloud folder is a
+            # different game with the same title, this one takes a cloud folder of its own, nothing is downloaded.
+            self._pending_cloud_notification.pop(entry.id, None)
+            self._pending_conflict_info.pop(entry.id, None)
+            self._claim_unique_cloud_folder(entry)
             return
         # Decided — the prompt has served its purpose and the stashed dates
         # are spent.

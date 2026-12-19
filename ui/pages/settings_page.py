@@ -296,6 +296,7 @@ class SettingsPage(PageScrollMixin, QWidget):
             self._build_section_excluded_paths,
             self._build_section_detection,
             self._build_section_browser,
+            self._build_section_launch_trust,
             self._build_section_transfer,
             self._build_section_inline,
         ]
@@ -373,6 +374,7 @@ class SettingsPage(PageScrollMixin, QWidget):
                 self._load_unified_ignored_list()
                 self._load_excluded_paths_list()
                 self._load_suppression_list()
+                self._load_launch_trust_list()
             except Exception as e:
                 logger.debug(f"Settings lists flush after build failed: {e}")
         if getattr(self, "_deferred_busy", None) is not None:
@@ -1385,6 +1387,93 @@ class SettingsPage(PageScrollMixin, QWidget):
         from ui.browser_check_prompt import clear_browser_data
         clear_browser_data(self)
 
+    def _build_section_launch_trust(self):
+        # ── Start targets confirmed once (core.launch_trust) ─────────────────
+        # A script, shortcut, network program or unknown link a card starts is asked about once; the yes is kept here
+        # (per PC, never imported). Its own section so it has its own entry in "Go to section…".
+        self._launch_trust_group = _group(t("settings.section_launch_trust"))
+        lt_vbox = QVBoxLayout(self._launch_trust_group)
+        lt_vbox.setSpacing(4)
+        lt_vbox.setContentsMargins(8, 8, 8, 8)
+
+        self._launch_trust_hint = QLabel(t("settings.launch_trust_hint"))
+        self._launch_trust_hint.setWordWrap(True)
+        lt_vbox.addWidget(self._launch_trust_hint)
+
+        self._launch_trust_search = self._make_search_box()
+        lt_vbox.addWidget(self._launch_trust_search)
+
+        self._launch_trust_list = QListWidget()
+        self._launch_trust_list.setFixedHeight(scaled(110, self))
+        self._launch_trust_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        self._bind_search_box(self._launch_trust_search, self._launch_trust_list)
+        lt_vbox.addWidget(self._launch_trust_list)
+
+        row = QWidget()
+        row_lay = QHBoxLayout(row)
+        row_lay.setContentsMargins(0, 0, 0, 0)
+        self._launch_trust_forget_btn = QPushButton(t("settings.launch_trust_forget"))
+        self._launch_trust_forget_btn.clicked.connect(self._forget_selected_launch_trust)
+        self._launch_trust_reset_btn = QPushButton(t("settings.launch_trust_reset"))
+        self._launch_trust_reset_btn.setToolTip(t("settings.launch_trust_reset_tooltip"))
+        self._launch_trust_reset_btn.clicked.connect(self._reset_launch_trust)
+        row_lay.addWidget(self._launch_trust_forget_btn)
+        row_lay.addWidget(self._launch_trust_reset_btn)
+        row_lay.addStretch(1)
+        lt_vbox.addWidget(row)
+
+        self._scroll_layout.addWidget(self._launch_trust_group)
+        self._apply_prefs_section_styles()
+        return self._launch_trust_group, "settings.section_launch_trust"
+
+    def _load_launch_trust_list(self):
+        """Fill the confirmed-start-targets list from core.launch_trust."""
+        if not getattr(self, "_built", False) or not hasattr(self, "_launch_trust_list"):
+            return
+        from PySide6.QtCore import Qt as _Qt
+        from core.launch_trust import approved_targets, shown
+        self._launch_trust_list.clear()
+        pairs = approved_targets()
+        self._launch_trust_reset_btn.setEnabled(bool(pairs))
+        self._launch_trust_forget_btn.setEnabled(bool(pairs))
+        if not pairs:
+            placeholder = QListWidgetItem(t("settings.launch_trust_empty"))
+            placeholder.setFlags(_Qt.ItemFlag.NoItemFlags)
+            placeholder.setForeground(QColor(palette('text_muted')))
+            self._launch_trust_list.addItem(placeholder)
+            return
+        rows = [(self._game_label(gid), gid, target) for gid, target in pairs]
+        for name, gid, target in sorted(rows, key=lambda r: (r[0].lower(), r[2].lower())):
+            item = QListWidgetItem(f"{name}  —  {shown(target)}")
+            item.setData(_Qt.ItemDataRole.UserRole, (gid, target))
+            item.setToolTip(f"{name}\n{shown(target)}")
+            self._launch_trust_list.addItem(item)
+        self._launch_trust_search.textChanged.emit(self._launch_trust_search.text())
+
+    def _forget_selected_launch_trust(self):
+        from PySide6.QtCore import Qt as _Qt
+        from core.launch_trust import revoke
+        pairs = [item.data(_Qt.ItemDataRole.UserRole) for item in self._launch_trust_list.selectedItems()]
+        pairs = [p for p in pairs if p]
+        if pairs:
+            revoke(pairs)
+        self._load_launch_trust_list()
+
+    def _reset_launch_trust(self):
+        from PySide6.QtWidgets import QMessageBox
+        from core.launch_trust import approved_targets, clear_all
+        from ui.modal_helpers import question_window_modal
+        if not approved_targets():
+            return
+        Yes, Cancel = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.Cancel
+        reply = question_window_modal(
+            self, t("settings.launch_trust_reset_title"), t("settings.launch_trust_reset_ask"), Yes | Cancel,
+            default_button=Cancel, button_texts={Yes: t("settings.launch_trust_reset")})
+        if reply != Yes:
+            return
+        clear_all()
+        self._load_launch_trust_list()
+
     def _build_section_transfer(self):
         # ── Config Transfer ─────────────────────────────────────────────────
         transfer_grp = _group(t("settings.section_config_transfer"))
@@ -1722,9 +1811,11 @@ class SettingsPage(PageScrollMixin, QWidget):
             (getattr(self, '_ignored_hint', None), _hint),
             (getattr(self, '_supp_hint', None), _hint),
             (getattr(self, '_exp_hint', None), _hint),
+            (getattr(self, '_launch_trust_hint', None), _hint),
             (getattr(self, '_suppressed_list', None), _list),
             (getattr(self, '_suppression_list', None), _list),
             (getattr(self, '_excluded_paths_list', None), _list),
+            (getattr(self, '_launch_trust_list', None), _list),
         ):
             if w is not None:
                 try:
@@ -2579,6 +2670,7 @@ class SettingsPage(PageScrollMixin, QWidget):
         "scan_auto_accept_games":    "_load_suppression_list",
         "suppressed_cloud_no_local": "_load_suppression_list",
         "auto_scan_deleted_paths":   "_load_excluded_paths_list",
+        "launch_approved_targets":   "_load_launch_trust_list",
     }
 
     def _apply_provider_state(self, *_):
@@ -2611,6 +2703,7 @@ class SettingsPage(PageScrollMixin, QWidget):
             self._load_suppression_list()
             self._p2p_friends_refresh()
             self._refresh_privacy_note()     # ("Don't show again" ticked in the note meanwhile)
+            self._load_launch_trust_list()   # (a start confirmed from the library meanwhile)
         except Exception as e:
             logger.debug(f"Settings lists refresh on show failed: {e}")
 
@@ -2670,8 +2763,8 @@ class SettingsPage(PageScrollMixin, QWidget):
         menu = QMenu(self)
         menu.setMinimumWidth(btn.width())
         menu.setStyleSheet(
-            f"QMenu {{ padding: 4px 0; }}"
-            f"QMenu::item {{ padding: 10px 16px; text-align: center; }}"
+            "QMenu { padding: 4px 0; }"
+            "QMenu::item { padding: 10px 16px; text-align: center; }"
         )
 
         file_act = QAction(file_label, menu)
@@ -3186,6 +3279,12 @@ class SettingsPage(PageScrollMixin, QWidget):
         self._browser_data_btn.setToolTip(t("settings.browser_data_clear_tooltip"))
         self._excluded_paths_group.setTitle(t("settings.excluded_paths_title"))
         self._excluded_paths_search.setPlaceholderText(t("settings.search_list"))
+        self._launch_trust_hint.setText(t("settings.launch_trust_hint"))
+        self._launch_trust_forget_btn.setText(t("settings.launch_trust_forget"))
+        self._launch_trust_reset_btn.setText(t("settings.launch_trust_reset"))
+        self._launch_trust_reset_btn.setToolTip(t("settings.launch_trust_reset_tooltip"))
+        self._launch_trust_search.setPlaceholderText(t("settings.search_list"))
+        self._load_launch_trust_list()
         self._suppression_search.setPlaceholderText(t("settings.search_list"))
         self._suppressed_search.setPlaceholderText(t("settings.search_list"))
 

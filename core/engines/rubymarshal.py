@@ -721,6 +721,124 @@ class MarshalSave:
             walk(stream, (i,), (self._stream_name(stream, i),), 0)
         return out
 
+    def find_hash(self, tail: tuple):
+        """The path of the first Hash whose labels end with *tail* (``("party", "items")``), or None."""
+        seen = set()
+
+        def walk(node, path, labels, depth):
+            if depth > 6 or id(node) in seen:
+                return None
+            seen.add(id(node))
+            for step, label, child in self._children(node):
+                here, names = path + (step,), labels + (label,)
+                if isinstance(child, RHash) and names[-len(tail):] == tail:
+                    return here
+                if isinstance(child, (list, RHash, RObject, RStructVal, RUserMarshal)):
+                    hit = walk(child, here, names, depth + 1)
+                    if hit is not None:
+                        return hit
+            return None
+
+        for i, stream in enumerate(self.streams):
+            hit = walk(stream, (i,), (self._stream_name(stream, i),), 0)
+            if hit is not None:
+                return hit
+        return None
+
+    def find_list(self, tail: tuple):
+        """The path of the first Array whose labels end with *tail* (``("Game_Switches", "data")``), or None."""
+        seen = set()
+
+        def walk(node, path, labels, depth):
+            if depth > 6 or id(node) in seen:
+                return None
+            seen.add(id(node))
+            for step, label, child in self._children(node):
+                here, names = path + (step,), labels + (label,)
+                if isinstance(child, list) and names[-len(tail):] == tail:
+                    return here
+                if isinstance(child, (list, RHash, RObject, RStructVal, RUserMarshal)):
+                    hit = walk(child, here, names, depth + 1)
+                    if hit is not None:
+                        return hit
+            return None
+
+        for i, stream in enumerate(self.streams):
+            hit = walk(stream, (i,), (self._stream_name(stream, i),), 0)
+            if hit is not None:
+                return hit
+        return None
+
+    def _list_at(self, container: tuple) -> list:
+        node = self.streams[container[0]]
+        for step in container[1:]:
+            node = self._child_at(node, step)
+        if not isinstance(node, list):
+            raise TypeError("not an Array")
+        return node
+
+    def fill_slot(self, container: tuple, index: int, value) -> int:
+        """``array[index] = value`` where the Array at *container* has nothing (nil, or not that long yet) - what
+        RPG Maker does for a switch or variable set the first time: Ruby fills the gap with nil. Returns the
+        length it had, for clear_slot."""
+        node = self._list_at(container)
+        if index < 0:
+            raise ValueError("no such place")
+        if index < len(node) and node[index] is not None:
+            raise ValueError("already there")
+        before = len(node)
+        if index >= before:
+            node.extend([None] * (index + 1 - before))
+        node[index] = value
+        return before
+
+    def clear_slot(self, container: tuple, index: int, before=None) -> None:
+        """Take back fill_slot: nil again, and the Array its old length when it was made longer for it."""
+        node = self._list_at(container)
+        if 0 <= index < len(node):
+            node[index] = None
+        if before is not None and len(node) > before and all(v is None for v in node[before:]):
+            del node[before:]
+
+    def table_at(self, path: tuple):
+        """The Hash the value at *path* sits in, when every pair of it is Integer => Integer (an RPG Maker bag, a
+        table of ids to counts), so one more pair is one more of the same - see _Format.table_at."""
+        if len(path) < 2 or path[-1][0] != "h":
+            return None
+        try:
+            node = self._get_parent(path)
+        except (IndexError, KeyError, TypeError, AttributeError):
+            return None
+
+        def plain_int(x):
+            return isinstance(x, int) and not isinstance(x, bool)
+
+        if not isinstance(node, RHash) or not node.pairs:
+            return None
+        if not all(plain_int(k) and plain_int(v) for k, v in node.pairs):
+            return None
+        return {"box": tuple(path[:-1]), "key": "int", "kind": "int", "taken": {str(k) for k, _ in node.pairs}}
+
+    def add_pair(self, container: tuple, key: int, value: int) -> None:
+        """Add ``key => value`` to the Hash at *container* - an Integer pair, as an RPG Maker bag keeps them."""
+        node = self.streams[container[0]]
+        for step in container[1:]:
+            node = self._child_at(node, step)
+        if not isinstance(node, RHash):
+            raise TypeError("not a Hash")
+        if any(isinstance(k, int) and not isinstance(k, bool) and k == key for k, _ in node.pairs):
+            raise ValueError("already there")
+        node.pairs.append((key, value))
+
+    def remove_pair(self, container: tuple, key: int) -> None:
+        """Take back what add_pair put in: the Integer *key*'s pair, if it is there."""
+        node = self.streams[container[0]]
+        for step in container[1:]:
+            node = self._child_at(node, step)
+        if isinstance(node, RHash):
+            node.pairs[:] = [(k, v) for k, v in node.pairs
+                             if not (isinstance(k, int) and not isinstance(k, bool) and k == key)]
+
     def set_value(self, path: tuple, value) -> None:
         parent = self._get_parent(path)
         current = self._child_at(parent, path[-1])

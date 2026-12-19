@@ -17,7 +17,7 @@ library entry on its own Save and a cancel changes nothing.
 import logging
 from datetime import datetime, timezone
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QDialog, QFrame, QHBoxLayout,
                                QLabel, QLineEdit, QPushButton, QScrollArea,
                                QTextEdit, QVBoxLayout, QWidget)
@@ -93,6 +93,37 @@ class _CountedTextEdit(QTextEdit):
             f"color:{palette('warning' if full else 'text_hint')};font-size:{scaled(10, self)}px;")
 
 
+class _WrapLabel(QLabel):
+    """A word-wrapped label that remembers how tall it is at each width.
+
+    A layout asks every wrapped label its height for a width several times per pass, and QLabel lays the whole text
+    out again each time it is asked. For a review of a few hundred Japanese characters that is about 10 ms an
+    answer (every character is a break opportunity, and the glyphs come from a fallback font): a page of DLsite
+    reviews held the window for seconds while its layout asked over and over. Asked again for a width it has
+    answered, it answers from memory; a new text, font or style forgets."""
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(text, parent)
+        self._heights = {}
+
+    def heightForWidth(self, width: int) -> int:
+        h = self._heights.get(width)
+        if h is None:
+            if len(self._heights) > 24:
+                self._heights.clear()
+            h = self._heights[width] = super().heightForWidth(width)
+        return h
+
+    def setText(self, text: str) -> None:
+        self._heights.clear()
+        super().setText(text)
+
+    def changeEvent(self, event) -> None:
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self._heights.clear()
+        super().changeEvent(event)
+
+
 class _ReviewCard(QFrame):
     """One stored review: rating, who, when, the text, the notes."""
 
@@ -164,7 +195,7 @@ class _ReviewCard(QFrame):
             body_row = QHBoxLayout()
             body_row.setSpacing(6)
             body_row.setAlignment(Qt.AlignmentFlag.AlignTop)
-            body = QLabel(text)
+            body = _WrapLabel(text)
             body.setWordWrap(True)
             body.setTextInteractionFlags(
                 Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -183,7 +214,7 @@ class _ReviewCard(QFrame):
 
         notes = (review.get("notes") or "").strip()
         if notes:
-            notes_lbl = QLabel(f"{t('reviews.notes')}: {notes}")
+            notes_lbl = _WrapLabel(f"{t('reviews.notes')}: {notes}")
             notes_lbl.setWordWrap(True)
             notes_lbl.setObjectName("review_notes")
             col.addWidget(notes_lbl)
@@ -474,29 +505,12 @@ class ReviewsDialog(QDialog):
             # it here is better than storing a blank row nobody can read.
             self._form_hint.setText(t("reviews.need_rating_or_text"))
             return
-        review = {
-            "rating": rating,
-            "reviewer": self._reviewer.text().strip(),
-            "text": text,
-            "notes": notes,
-            "at": _now_iso(),
-        }
         if 0 <= self._editing_index < len(self._reviews):
-            kept = self._reviews[self._editing_index]
-            # Keep where it came from and when it was first written: editing
-            # a web review's wording does not make it this user's own.
-            review["source"] = kept.get("source", "user")
-            review["at"] = kept.get("at") or review["at"]
-            if kept.get("id"):
-                review["id"] = kept["id"]
-            if kept.get("vote_count"):
-                review["vote_count"] = kept["vote_count"]
-            if kept.get("version"):
-                review["version"] = kept["version"]      # (what it was written for: an edit does not change that)
-            self._reviews[self._editing_index] = review
+            # (build_review keeps where it came from and when it was first written)
+            self._reviews[self._editing_index] = build_review(rating, self._reviewer.text(), text, notes,
+                                                              self._reviews[self._editing_index])
         else:
-            review["source"] = "user"
-            self._reviews.insert(0, review)   # newest first
+            self._reviews.insert(0, build_review(rating, self._reviewer.text(), text, notes))   # newest first
             self._page = 1
         self._reset_form()
         self._refresh()
@@ -648,3 +662,108 @@ class ReviewsDialog(QDialog):
     def reviews(self) -> list:
         """The edited reviews — only meaningful after the dialog was accepted."""
         return [dict(r) for r in self._reviews]
+
+
+def build_review(rating, reviewer: str, text: str, notes: str, kept: dict | None = None) -> dict:
+    """A review as stored (see core.library): *kept* is the one it replaces, whose source, first date, id, vote
+    count and version an edit keeps - editing a web review's wording does not make it the user's own."""
+    review = {"rating": quantize_rating(rating), "reviewer": (reviewer or "").strip(),
+              "text": (text or "").strip(), "notes": (notes or "").strip(), "at": _now_iso()}
+    if kept:
+        review["source"] = kept.get("source", "user")
+        review["at"] = kept.get("at") or review["at"]
+        for key in ("id", "vote_count", "version"):
+            if kept.get(key):
+                review[key] = kept[key]
+    else:
+        review["source"] = "user"
+    return review
+
+
+class ReviewEditDialog(QDialog):
+    """One review, written or edited in one step: the stars, who wrote it (empty: you), the review and the private
+    notes; Save is the end of it. What the reviews tab of the add/edit window opens - the full panel above stays for
+    the code that still uses it."""
+
+    def __init__(self, game_name: str, review: dict | None = None, parent=None):
+        super().__init__(parent)
+        self._kept = dict(review) if review else None
+        self._result = None
+        title = t("reviews.editing") if review else t("reviews.new")
+        self.setWindowTitle(f"{title} — {game_name}" if game_name else title)
+        ReviewsDialog._apply_window_chrome(self)
+        self.setWindowModality(Qt.WindowModality.WindowModal)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(8)
+        head = QLabel(title)
+        head.setObjectName("dialog_title")
+        root.addWidget(head)
+        line = QHBoxLayout()
+        line.setSpacing(10)
+        self._stars = StarRatingInput()
+        line.addWidget(self._stars)
+        self._score = QLabel()
+        self._score.setObjectName("review_score")
+        self._stars.value_changed.connect(self._on_stars)
+        line.addWidget(self._score)
+        self._reviewer = QLineEdit()
+        self._reviewer.setPlaceholderText(t("reviews.reviewer_placeholder"))
+        self._reviewer.setObjectName("review_reviewer")
+        line.addWidget(self._reviewer, 1)
+        root.addLayout(line)
+        self._text = _CountedTextEdit(REVIEW_MAX_CHARS, t("reviews.text_placeholder"), scaled(170, self))
+        root.addWidget(self._text)
+        root.addWidget(self._text.counter)
+        notes_lbl = QLabel(t("reviews.notes_label"))      # (the placeholder is gone once there is text)
+        notes_lbl.setObjectName("review_when")
+        root.addWidget(notes_lbl)
+        self._notes = _CountedTextEdit(NOTES_MAX_CHARS, t("reviews.notes_placeholder"), scaled(64, self))
+        root.addWidget(self._notes)
+        root.addWidget(self._notes.counter)
+        footer = QHBoxLayout()
+        self._hint = QLabel("")
+        self._hint.setObjectName("review_form_hint")
+        footer.addWidget(self._hint)
+        footer.addStretch()
+        cancel = QPushButton(t("common.cancel"))
+        cancel.clicked.connect(self.reject)
+        footer.addWidget(cancel)
+        save = QPushButton(t("common.save"))
+        save.setObjectName("form_primary_btn")
+        save.setDefault(True)
+        save.clicked.connect(self._on_save)
+        footer.addWidget(save)
+        root.addLayout(footer)
+        if review:
+            self._stars.set_value(review_rating(review))
+            self._reviewer.setText(review.get("reviewer") or "")
+            self._text.setPlainText(review.get("text") or "")
+            self._notes.setPlainText(review.get("notes") or "")
+        self._on_stars(self._stars.value())
+        self.resize(scaled(560, self), self.sizeHint().height())
+
+    def _on_stars(self, value: float):
+        value = quantize_rating(value)
+        self._score.setText(f"{value:.2f}".rstrip("0").rstrip(".") if value else t("rating.unrated_short"))
+
+    def _on_save(self):
+        if not quantize_rating(self._stars.value()) and not self._text.toPlainText().strip():
+            self._hint.setText(t("reviews.need_rating_or_text"))       # (a review with neither says nothing)
+            return
+        self._result = build_review(self._stars.value(), self._reviewer.text(), self._text.toPlainText(),
+                                    self._notes.toPlainText(), self._kept)
+        self.accept()
+
+    def review(self):
+        """The review written, after the dialog was accepted; None otherwise."""
+        return dict(self._result) if self._result else None
+
+    def showEvent(self, event):
+        ReviewsDialog._apply_window_chrome(self)
+        parent = self.parentWidget()
+        if parent is not None and parent.isVisible():
+            geo = self.frameGeometry()
+            geo.moveCenter(parent.frameGeometry().center())
+            self.move(geo.topLeft())
+        super().showEvent(event)

@@ -26,7 +26,7 @@ class ConflictDialog(TopmostPinMixin, QDialog):
     in-game blur vignette.
     """
 
-    resolution = Signal(str)  # "local" | "cloud" | "both"
+    resolution = Signal(str)  # "local" | "cloud" | "both" | "homonym" | "cancel"
 
     def __init__(
         self,
@@ -34,8 +34,17 @@ class ConflictDialog(TopmostPinMixin, QDialog):
         local_mtime: Optional[datetime],
         cloud_mtime: Optional[datetime],
         parent=None,
+        show_homonym: bool = False,
+        user_initiated: bool = False,
     ):
         super().__init__(parent)
+        # *show_homonym*: the cloud copy was never reconciled with this game (not a divergence of the same saves), so it
+        # can be a different game with the same title - the way out the notification's menu offers, offered here too.
+        # *user_initiated*: opened by a click (the notification's button): the window takes the foreground once, so it
+        # and the dimmed backdrop are in front of the game at once, not after a first click on the window.
+        self._show_homonym = show_homonym
+        self._user_initiated = user_initiated
+        self._activated_once = False
         self.setWindowTitle(t("sync.conflict_title"))
         self.setWindowModality(Qt.WindowModality.ApplicationModal)
         self._topmost_timer = None
@@ -48,6 +57,10 @@ class ConflictDialog(TopmostPinMixin, QDialog):
     def showEvent(self, event):
         super().showEvent(event)
         self.start_topmost_pin()
+        if self._user_initiated and not self._activated_once:
+            self._activated_once = True
+            self.raise_()
+            self.activateWindow()
 
     def closeEvent(self, event):
         self.stop_topmost_pin()
@@ -119,6 +132,11 @@ class ConflictDialog(TopmostPinMixin, QDialog):
 
         btn_row.addWidget(keep_local)
         btn_row.addWidget(keep_both)
+        if self._show_homonym:
+            homonym = QPushButton(t("overlay.is_homonym"))
+            homonym.setToolTip(t("sync.homonym_tooltip"))
+            homonym.clicked.connect(lambda: self._resolve("homonym"))
+            btn_row.addWidget(homonym)
         btn_row.addStretch()
         btn_row.addWidget(keep_cloud)
         layout.addLayout(btn_row)

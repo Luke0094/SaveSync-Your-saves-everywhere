@@ -383,6 +383,13 @@ class SavePathItem(QWidget):
         self.checkboxes = []
         self.open_buttons = []
         self.delete_buttons = []
+        # Save FILES that sit in one folder (the saves beside a game's program: Save04.rvdata2, Save05.rvdata2...) are
+        # listed under that folder, one heading for all of them, instead of each as a row of its own showing the same
+        # long folder path. Parallel to self.paths: the group key of each row (None when it is not in a group) and the
+        # widget holding the row (None for an ungrouped row, whose layout holds its widgets directly).
+        self._file_groups: dict = {}
+        self._group_of: list = []
+        self._row_boxes: list = []
 
         self.init_ui()
 
@@ -461,8 +468,16 @@ class SavePathItem(QWidget):
         duplicate = _pid(path) in self._duplicate_keys
         if duplicate:
             self._ensure_dup_header()
-        path_layout = QHBoxLayout()
-        path_layout.setContentsMargins(20, 2, 2, 2)
+        group_key = None if duplicate else self._file_group_key(path)
+        row_box = None
+        if group_key is not None:
+            grp = self._file_groups.get(group_key) or self._make_file_group(str(Path(path).parent), group_key)
+            row_box = QWidget()
+            path_layout = QHBoxLayout(row_box)
+            path_layout.setContentsMargins(38, 0, 2, 0)
+        else:
+            path_layout = QHBoxLayout()
+            path_layout.setContentsMargins(20, 2, 2, 2)
 
         # The path is the checkbox's own label and save paths are routinely
         # longer than the panel, so it is elided in the middle: without that
@@ -476,10 +491,15 @@ class SavePathItem(QWidget):
         if is_registry_path(path):
             checkbox.setTooltipSuffix(t('auto_scan.registry_key_tooltip'))
             checkbox.setFullText(f"\U0001f5dd {registry_display(path)}")
+        elif group_key is not None:
+            checkbox.setTooltipSuffix(path)
+            checkbox.setFullText(f"\U0001f4c4 {Path(path).name}")
         else:
             checkbox.setFullText(f"\U0001f4c1 {path}")
         checkbox.setChecked(not duplicate)
         self.checkboxes.append(checkbox)
+        self._group_of.append(group_key)
+        self._row_boxes.append(row_box)
         path_layout.addWidget(checkbox, 1)
 
         # Open button — deciding whether a detected path really holds this
@@ -503,6 +523,25 @@ class SavePathItem(QWidget):
         self.delete_buttons.append(delete_btn)
         path_layout.addWidget(delete_btn)
 
+        from ui.widgets.file_list_widget import FileListWidget
+        if group_key is not None:
+            # Under its folder's heading, after the group's last row. The file browser of a single file only says
+            # "(1 file)": kept (the lists stay parallel to self.paths) but not shown.
+            grp = self._file_groups[group_key]
+            checkbox.toggled.connect(partial(self._sync_group_check, group_key))
+            # (ticking a save file the scan found ticks the others of its family - Save04 with Save05 - too)
+            checkbox.clicked.connect(partial(self._on_group_file_clicked, group_key, checkbox))
+            at = layout.indexOf(grp["widgets"][-1] if grp["widgets"] else grp["header"]) + 1
+            layout.insertWidget(at, row_box)
+            file_list = FileListWidget(path)
+            file_list.setVisible(False)
+            self.file_lists.append(file_list)
+            layout.insertWidget(at + 1, file_list)
+            grp["widgets"] += [row_box, file_list]
+            grp["keys"].add(_pid(path))
+            self._sync_group_check(group_key)
+            return
+
         # Insert at the end-of-rows anchor if it already exists (i.e. this
         # call came from add_paths() after init_ui() already ran); otherwise
         # just append (still building the initial rows).
@@ -515,13 +554,115 @@ class SavePathItem(QWidget):
             layout.addLayout(path_layout)
 
         # Collapsible file browser under each path
-        from ui.widgets.file_list_widget import FileListWidget
         file_list = FileListWidget(path)
         self.file_lists.append(file_list)
         if insert_at >= 0:
             layout.insertWidget(insert_at + 1, file_list)
         else:
             layout.addWidget(file_list)
+
+    @staticmethod
+    def _file_group_key(path: str):
+        """The folder a save FILE is listed under (its identity), or None for a folder, a registry key or a path that
+        is not on disk."""
+        from core.registry_saves import is_registry_path
+        from core.save_detector import path_identity as _pid
+        if not path or is_registry_path(path):
+            return None
+        try:
+            if not Path(path).is_file():
+                return None
+        except OSError:
+            return None
+        return _pid(str(Path(path).parent)) or None
+
+    def row_label(self, path: str) -> str:
+        """What a row shows for *path*: the file name under its folder's heading, else the whole path."""
+        try:
+            i = self.paths.index(path)
+        except ValueError:
+            return path
+        return Path(path).name if self._group_of[i] is not None else path
+
+    def _make_file_group(self, folder: str, group_key: str) -> dict:
+        """The heading of the save files in *folder*: its tick ticks / unticks them all, its bin removes them all."""
+        from functools import partial
+        layout = self.layout()
+        header = QWidget()
+        hl = QHBoxLayout(header)
+        hl.setContentsMargins(20, 2, 2, 0)
+        cb = ElidedCheckBox()
+        cb.setObjectName("list_cb_sm")
+        cb.setFullText(f"\U0001f4c1 {folder}")
+        cb.setTooltipSuffix(t('auto_scan.file_group_tip'))
+        cb.clicked.connect(partial(self._on_group_clicked, group_key))
+        hl.addWidget(cb, 1)
+        open_btn = QPushButton("\U0001f4c2")
+        open_btn.setFixedSize(scaled(24, self), scaled(24, self))
+        open_btn.setObjectName("auto_scan_icon_btn")
+        open_btn.setToolTip(t('add_game.open_folder'))
+        open_btn.clicked.connect(partial(self._open_path, folder))
+        hl.addWidget(open_btn)
+        del_btn = QPushButton("\U0001f5d1")
+        del_btn.setFixedSize(scaled(24, self), scaled(24, self))
+        del_btn.setObjectName("auto_scan_icon_btn")
+        del_btn.setToolTip(t('auto_scan.remove_file_group'))
+        del_btn.clicked.connect(partial(self._delete_group, group_key))
+        hl.addWidget(del_btn)
+        anchor = self._dup_header if self._dup_header is not None else getattr(self, '_rows_end_anchor', None)
+        insert_at = layout.indexOf(anchor) if anchor is not None else -1
+        if insert_at >= 0:
+            layout.insertWidget(insert_at, header)
+        else:
+            layout.addWidget(header)
+        grp = {"header": header, "cb": cb, "widgets": [], "keys": set()}
+        self._file_groups[group_key] = grp
+        return grp
+
+    def _group_indices(self, group_key) -> list:
+        return [i for i, k in enumerate(self._group_of) if k == group_key]
+
+    def _on_group_clicked(self, group_key, checked=False):
+        grp = self._file_groups.get(group_key)
+        if grp is None:
+            return
+        state = grp["cb"].isChecked()
+        for i in self._group_indices(group_key):
+            self.checkboxes[i].setChecked(state)
+        self._sync_group_check(group_key)
+
+    def _on_group_file_clicked(self, group_key, checkbox, *_):
+        """A found save file ticked by hand brings the others of its family along (same name but the slot
+        number, same extension: core.save_detector._looks_like_save_sibling) - picking one save of a game picks
+        its saves. Unticking leaves the others as they are: each is still the player's to keep or leave out.
+        (The state is read off the box clicked: a slot with defaults may be called without clicked's argument.)"""
+        if not checkbox.isChecked():
+            self._sync_group_check(group_key)
+            return
+        from core.save_detector import _looks_like_save_sibling
+        try:
+            name = Path(self.paths[self.checkboxes.index(checkbox)]).name
+        except ValueError:
+            return
+        for i in self._group_indices(group_key):
+            if not self.checkboxes[i].isChecked() and _looks_like_save_sibling(name, Path(self.paths[i]).name):
+                self.checkboxes[i].setChecked(True)
+        self._sync_group_check(group_key)
+
+    def _sync_group_check(self, group_key, *_):
+        """The heading is ticked while every file under it is."""
+        grp = self._file_groups.get(group_key)
+        if grp is None:
+            return
+        idx = self._group_indices(group_key)
+        cb = grp["cb"]
+        cb.blockSignals(True)
+        cb.setChecked(bool(idx) and all(self.checkboxes[i].isChecked() for i in idx))
+        cb.blockSignals(False)
+
+    def _delete_group(self, group_key, checked=False):
+        for i in reversed(self._group_indices(group_key)):
+            self.delete_path(i)
 
     def _ensure_dup_header(self):
         """The heading above the duplicate copies, made on first need and shown while there are any."""
@@ -612,13 +753,41 @@ class SavePathItem(QWidget):
                 self._locally_deleted_paths.append(path_to_delete)
 
             # Remove file list widget from UI
+            fl_removed = None
             if index < len(self.file_lists):
-                fl = self.file_lists[index]
+                fl = fl_removed = self.file_lists[index]
                 fl.setVisible(False)
                 if fl.parent() and fl.parent().layout():
                     fl.parent().layout().removeWidget(fl)
                 fl.deleteLater()
                 del self.file_lists[index]
+
+            # A row under a folder's heading: its own box goes, and the heading with the group's last row.
+            group_key = self._group_of[index] if index < len(self._group_of) else None
+            row_box = self._row_boxes[index] if index < len(self._row_boxes) else None
+            if row_box is not None:
+                row_box.setVisible(False)
+                if row_box.parent() and row_box.parent().layout():
+                    row_box.parent().layout().removeWidget(row_box)
+                row_box.deleteLater()
+            if index < len(self._group_of):
+                del self._group_of[index]
+            if index < len(self._row_boxes):
+                del self._row_boxes[index]
+            if group_key is not None:
+                grp = self._file_groups.get(group_key)
+                if grp is not None:
+                    from core.save_detector import path_identity as _pid
+                    grp["keys"].discard(_pid(path_to_delete))
+                    grp["widgets"] = [w for w in grp["widgets"]
+                                      if w is not row_box and w is not fl_removed]
+                    if group_key not in self._group_of:
+                        header = grp["header"]
+                        header.setVisible(False)
+                        if header.parent() and header.parent().layout():
+                            header.parent().layout().removeWidget(header)
+                        header.deleteLater()
+                        self._file_groups.pop(group_key, None)
 
             # Remove from lists
             del self.paths[index]
@@ -626,6 +795,8 @@ class SavePathItem(QWidget):
             del self.delete_buttons[index]
             if index < len(self.open_buttons):
                 del self.open_buttons[index]
+            if group_key is not None:
+                self._sync_group_check(group_key)
 
             # Rebind remaining delete buttons with corrected indices
             from functools import partial
@@ -1125,15 +1296,55 @@ class AutoScanDialog(TopmostPinMixin, QDialog):
         header.setObjectName("auto_scan_game_header")
         self._existing_layout.addWidget(header)
 
+        # Save FILES in one folder (beside the game's program) under one heading for the folder, as in the proposals.
+        _group_folder: dict = {}
+        _group_members: dict = {}
         for path in paths:
+            key = SavePathItem._file_group_key(path)
+            if key is not None:
+                _group_folder.setdefault(key, str(Path(path).parent))
+                _group_members.setdefault(key, []).append(path)
+        ordered: list = []
+        _placed: set = set()
+        for path in paths:
+            key = SavePathItem._file_group_key(path)
+            if key is None:
+                ordered.append((path, None))
+            elif key not in _placed:
+                _placed.add(key)
+                ordered.append((None, key))
+                ordered += [(m, key) for m in _group_members[key]]
+
+        for path, gkey in ordered:
+            if path is None:
+                folder = _group_folder[gkey]
+                head = QHBoxLayout()
+                head.setContentsMargins(20, 1, 2, 1)
+                head_lbl = ElidedCheckBox()
+                head_lbl.setObjectName("list_cb_sm")
+                head_lbl.setFullText(f"\U0001f4c1 {folder}")
+                head_lbl.setTooltipSuffix(t('auto_scan.file_group_tip'))
+                head_lbl.setChecked(any(m not in excluded for m in _group_members[gkey]))
+                head_lbl.setEnabled(False)
+                head.addWidget(head_lbl, 1)
+                head_open = QPushButton("\U0001f4c2")
+                head_open.setFixedSize(scaled(24, self), scaled(24, self))
+                head_open.setObjectName("auto_scan_icon_btn")
+                head_open.setToolTip(t('add_game.open_folder'))
+                head_open.clicked.connect(partial(open_path_for_inspection, self, folder))
+                head.addWidget(head_open)
+                self._existing_layout.addLayout(head)
+                continue
             row = QHBoxLayout()
-            row.setContentsMargins(20, 1, 2, 1)
+            row.setContentsMargins(38 if gkey is not None else 20, 1, 2, 1)
 
             cb = ElidedCheckBox()
             cb.setObjectName("list_cb_sm")
             if is_registry_path(path):
                 cb.setTooltipSuffix(t('auto_scan.registry_key_tooltip'))
                 cb.setFullText(f"\U0001f5dd {registry_display(path)}")
+            elif gkey is not None:
+                cb.setFullText(f"\U0001f4c4 {Path(path).name}")
             else:
                 cb.setFullText(f"\U0001f4c1 {path}")
             # Ticked = backed up. Unticked = in save_paths but skipped, which
@@ -1154,6 +1365,8 @@ class AutoScanDialog(TopmostPinMixin, QDialog):
 
             self._existing_layout.addLayout(row)
 
+            if gkey is not None:
+                continue            # (one file: its browser would only say "(1 file)")
             file_list = FileListWidget(path, game_id)
             file_list.set_selectable(False)
             self._existing_layout.addWidget(file_list)
@@ -1394,7 +1607,7 @@ class AutoScanDialog(TopmostPinMixin, QDialog):
                     # a path the user threw away must say so on its face.
                     try:
                         cb.setFullText(
-                            f"\U0001f5d1 {path}   "
+                            f"\U0001f5d1 {item.row_label(path)}   "
                             + t("auto_scan.removed_tag"))
                         cb.setTooltipSuffix(t("auto_scan.previously_removed"))
                     except Exception:
@@ -1977,6 +2190,7 @@ class AutoScanDialog(TopmostPinMixin, QDialog):
                                             new_info.extract_version = file_info.extract_version
                                             new_info.internal_attr = file_info.internal_attr
                                             new_info.reserved = file_info.reserved
+                                            new_info.extra = file_info.extra     # (the exact time of writing: "UT")
                                             
                                             # Write file with preserved metadata
                                             cleaned_zip.writestr(new_info, file_data)

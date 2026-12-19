@@ -1,9 +1,9 @@
 """Generic reader for a save a game locks with a key derived from the
 player's own SteamID64 — no password, no key file, nothing the game ships
 that names it, because the game does not need to: it already knows whose
-save it is. Borderlands 4 is the one documented recipe today (see
+save it is. One documented recipe exists today (see
 steamid_aes_recipes.RECIPES), reverse-engineered by the community rather
-than looked up anywhere official — Gearbox documents none of this — but the
+than looked up anywhere official — its publisher documents none of this — but the
 shape (a constant baked into the game, XORed against the player's SteamID64
 to make a key unique per player) is a known, recurring pattern, not
 something this one game happens to do. Add the next documented recipe to
@@ -12,7 +12,7 @@ that table, not a new module: nothing in HERE is specific to any one game.
 Two ways to learn the SteamID64 a save needs, tried in order:
 
 1. Read straight out of the save's own path, when the game puts its saves
-   in a per-player folder named after it (Borderlands 4's own
+   in a per-player folder named after it (the documented recipe's
    ``Saved/SaveGames/<SteamID64>/`` is exactly this) — exact, no guessing.
 2. Otherwise, every SteamID64 that has ever used Steam on THIS machine
    (read from Steam's own ``userdata/<AccountID>/`` folders, Windows and
@@ -188,7 +188,7 @@ def find_save_plaintext(data: bytes, recipe: SteamIdRecipe, path=None) -> tuple:
 
 
 # ── The recipe's own crypto/container shape ─────────────────────────────
-# (Verified against Borderlands 4's own recipe; a future recipe whose
+# (Verified against the documented recipe; a future recipe whose
 # container differs — a different compression, a different trailer — would
 # need this section to grow a per-recipe hook rather than assuming every
 # recipe looks exactly like this one, but there is only the one documented

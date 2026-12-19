@@ -531,6 +531,11 @@ def _merge_game(existing: 'GameEntry', imported_dict: dict,
         existing.reviews = merged_reviews
 
     # Merge cloud metadata (copy to avoid in-place mutation before update_game)
+    imported_watch = imported_dict.get("update_watch") or {}
+    if isinstance(imported_watch, dict) and imported_watch:
+        from core.update_watch import merge as _merge_watch
+        existing.update_watch = _merge_watch(existing.update_watch, imported_watch)
+
     imported_cloud = imported_dict.get("cloud_metadata", {})
     if imported_cloud and machine_paths:
         merged = dict(existing.cloud_metadata)

@@ -110,13 +110,14 @@ def fetch_info_from_url(url: str) -> Optional[GameInfo]:
         # as: without it the page answers in Japanese and so do its tags. The
         # search path does the same (and follows the canonical page when the
         # section it was pasted under only serves the Japanese one).
+        from core.store_links import dlsite_english
         base = u.split("?")[0]
         info = _scrape_dlsite_en(base)
         if info and info.name:
             info.source = "dlsite"
-            info.store_url = info.store_url or (base + "?locale=en_US")
+            info.store_url = dlsite_english(info.store_url or base)
             return info
-        u = base + "?locale=en_US"
+        u = dlsite_english(base)
     status, html = _fetch_html_ex(u)
     if status == 0:
         raise UrlFetchError('network')
@@ -183,7 +184,7 @@ def _score_against_hints(result_name: str, primary: str, secondary_hints: list[s
     - Secondary hints (exe stem, folder name) can only *raise* the score if
       they produce a result that also matches the primary reasonably well.
     - A result found only via a short exe stem (e.g. "sol") must score ≥ 60
-      against the primary before it's accepted, preventing "sol" → "Nine Sols".
+      against the primary before it's accepted, preventing "sol" → any title with "Sols" in it.
     """
     primary_score = _fuzzy_score(primary, result_name)
     # If the primary already gives a good match, use that
@@ -452,8 +453,8 @@ def search_game_info_multi(game_name: str, appid: Optional[str] = None,
         )
         if _skip_search:
             logger.info(
-                f"Primary name is generic with no non-generic hints — "
-                f"skipping targeted and generic web fallback"
+                "Primary name is generic with no non-generic hints — "
+                "skipping targeted and generic web fallback"
             )
             return []
         # Step 1: trusted targeted sites (tier 2). Guarded on its OWN so a

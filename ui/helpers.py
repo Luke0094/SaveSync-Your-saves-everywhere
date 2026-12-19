@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import shiboken6 as sip
-from PySide6.QtCore import QObject, QPoint, QThread, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QThread, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush, QColor, QCursor, QFontMetrics, QImage, QPainter, QPen, QPixmap,
     QPolygon,
@@ -209,8 +209,9 @@ def open_web_page(url) -> bool:
         if u:
             logger.warning(f"Not opening {u!r}: not a web page")  # i18n-ignore (log text)
         return False
+    from core.store_links import dlsite_english
     import webbrowser
-    webbrowser.open(u)
+    webbrowser.open(dlsite_english(u))      # (a DLsite page in English, however the link was kept)
     return True
 
 
@@ -2083,11 +2084,37 @@ def ui_scale(widget: QWidget | None = None) -> float:
     must grow/shrink window geometry with the same factor.
     """
     if _read_ui_scale_auto():
-        return max(
+        auto = max(
             ui_scale_quality_min(widget),
             min(_UI_SCALE_QUALITY_MAX, ui_scale_ideal(widget)),
         )
+        floor = _window_scale_floor(widget)
+        return max(auto, floor) if floor else auto
     return max(0.50, min(4.00, _read_ui_scale_pref()))
+
+
+def _window_scale_floor(widget) -> float:
+    """The least scale *widget*'s window asks for (its ``ui_scale_floor()``), 0 when it asks for none.
+
+    The automatic scale shrinks everything on a small desktop so the MAIN window fits it - the right call for a
+    1100x700 layout, the wrong one for a small card such as the overlay: a game that switches the display to 800x600
+    (533x400 at OS 150%) took its text down to 6 px, then the monitor blew that up into a smear. A window that knows
+    how little room it needs says how far down it may go. A popup (a menu opened from it) asks its opener."""
+    if widget is None:
+        return 0.0
+    try:
+        win = widget.window()
+        for _ in range(3):
+            fn = getattr(win, "ui_scale_floor", None)
+            if fn is not None:
+                return float(fn())
+            parent = win.parentWidget()
+            if parent is None:
+                return 0.0
+            win = parent.window()
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        pass
+    return 0.0
 
 
 def scale_window_geometry(window: QWidget, prev: float, cur: float) -> None:
@@ -3235,6 +3262,96 @@ def apply_game_friendly_flags(dialog):
         flags |= Qt.WindowType.WindowStaysOnTopHint
     dialog.setWindowFlags(flags)
     dialog.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+
+def wrap_elide(text: str, font, width: int, max_lines: int = 2):
+    """(*text* broken into at most *max_lines* lines of *width* px in *font*, the last cut with "…" when it runs
+    over; whether it was cut). Broken between words, inside a word only when one alone is wider than the line."""
+    from PySide6.QtGui import QTextLayout, QTextOption
+    text = " ".join(str(text or "").split())
+    if not text or width <= 0:
+        return [text], False
+    layout = QTextLayout(text, font)
+    option = QTextOption()
+    option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+    layout.setTextOption(option)
+    layout.beginLayout()
+    spans = []
+    while True:
+        line = layout.createLine()
+        if not line.isValid():
+            break
+        line.setLineWidth(width)
+        spans.append((line.textStart(), line.textLength()))
+    layout.endLayout()
+    if len(spans) <= max_lines:
+        return [text[a:a + n].strip() for a, n in spans] or [text], False
+    lines = [text[a:a + n].strip() for a, n in spans[:max_lines - 1]]
+    rest = text[spans[max_lines - 1][0]:]
+    lines.append(QFontMetrics(font).elidedText(rest, Qt.TextElideMode.ElideRight, width))
+    return lines, True
+
+
+class WrapElidedLabel(QLabel):
+    """A title on at most *max_lines* lines (two by default), broken between words, the last cut with "…" when it
+    runs over; the whole of it in the tooltip then. For names, which read whole on two lines where a one-line elide
+    would leave half of them."""
+
+    def __init__(self, text: str = "", parent=None, *, max_lines: int = 2, own_tooltip: bool = True):
+        super().__init__(parent)
+        self._full = ""
+        self._max_lines = max(1, int(max_lines))
+        self._own_tooltip = own_tooltip
+        self._lines = 1
+        self._laid_for = None
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setMinimumWidth(scaled(40, self))
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setFullText(text)
+
+    def setFullText(self, text: str):
+        self._full = text or ""
+        self._laid_for = None
+        self._relayout()
+
+    def fullText(self) -> str:
+        return self._full
+
+    def _relayout(self):
+        w = self.width()
+        key = (w, self._full, self.font().key())
+        if key == self._laid_for:
+            return
+        self._laid_for = key
+        if w <= 0:
+            lines, cut = [self._full], False
+        else:
+            lines, cut = wrap_elide(self._full, self.font(), max(1, w - 2), self._max_lines)
+        super().setText("\n".join(lines))
+        if self._own_tooltip:
+            self.setToolTip(self._full if cut else "")
+        if len(lines) != self._lines:
+            self._lines = len(lines)
+            self.updateGeometry()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._relayout()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self._laid_for = None
+            self._relayout()
+
+    def sizeHint(self):
+        from PySide6.QtCore import QSize
+        fm = QFontMetrics(self.font())
+        return QSize(fm.horizontalAdvance(self._full) + 8, fm.lineSpacing() * self._lines + 2)
+
+    def minimumSizeHint(self):
+        from PySide6.QtCore import QSize
+        return QSize(40, QFontMetrics(self.font()).lineSpacing() * self._lines + 2)
 
 
 class ElidedLabel(QLabel):

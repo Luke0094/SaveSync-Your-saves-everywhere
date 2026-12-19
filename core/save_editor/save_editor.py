@@ -57,8 +57,8 @@ _RECOGNISED_ONLY = {
     # here is one that has none to offer, or one that is encrypted.
     ".asd": ("AliceSoft System 4", Phrase("cheats.reason_alicesoft_asd")),  # i18n-ignore (engine name)
     ".vsf": ("AliceSoft System 4", Phrase("cheats.reason_alicesoft_vsf")),  # i18n-ignore (engine name)
-    # RPG Developer Bakin — "YUKRDATA", then its Yukar runtime's own object
-    # stream. Same reason: read, not described.
+    # RPG Developer Bakin — save slots open (BakinFormat); what reaches here
+    # is the engine's two-chunk settings file, or a slot that did not read.
     ".sgs": ("RPG Developer Bakin", Phrase("cheats.reason_bakin_sgs")),
     # Classic MJR TADS 3 machine state — binary VM snapshot, not a value list.
     ".t3v": ("TADS", Phrase("cheats.reason_tads_t3v")),
@@ -233,6 +233,139 @@ class SaveDocument:
         for f in self.fields:
             if f.path == path:
                 f.value = value
+
+    def find_container(self, tail: tuple):
+        """See _Format.find_container: where a table of id -> number sits, None when there is none."""
+        try:
+            return self._fmt.find_container(tuple(tail))
+        except Exception:
+            return None
+
+    def table_at(self, path: tuple):
+        """See _Format.table_at: the table the value at *path* sits in, when it can take a new entry, or None."""
+        if self.read_only:
+            return None
+        try:
+            return self._fmt.table_at(tuple(path))
+        except Exception:
+            return None
+
+    def add_entry(self, container: tuple, key, value) -> None:
+        """A new ``key: value`` in the table at *container* (_Format.add_entry); the fields are read again.
+
+        Proved before it is kept, since a new entry is the one edit that changes the save's SHAPE: every value
+        there before must still be there, unchanged; exactly one value must be new - this one, under this key -;
+        and the bytes the save would now be written as must read back to exactly those values. Anything else
+        takes the entry back out and raises: nothing reaches the file."""
+        if self.read_only:
+            raise SaveEditorError(
+                "this save can be read but not rewritten safely",
+                "cheats.err_read_only")
+        self._proved_add(lambda: self._fmt.add_entry(container, key, value),
+                         lambda: self._fmt.remove_entry(container, key), key, value)
+
+    def find_list(self, tail: tuple):
+        """See _Format.find_list: where a list (RPG Maker's switches, its variables) sits, None when there is none."""
+        try:
+            return self._fmt.find_list(tuple(tail))
+        except Exception:
+            return None
+
+    def fill_slot(self, container: tuple, index: int, value) -> None:
+        """*value* where the list at *container* has nothing at *index* (_Format.fill_slot): a switch or variable
+        the game never set. Proved as add_entry is - exactly one new value, this one, at this place."""
+        if self.read_only:
+            raise SaveEditorError(
+                "this save can be read but not rewritten safely",
+                "cheats.err_read_only")
+        self._proved_add(lambda: self._fmt.fill_slot(container, int(index), value),
+                         lambda: self._fmt.clear_slot(container, int(index)), int(index), value)
+
+    def clear_slot(self, container: tuple, index: int) -> None:
+        """Take back a fill_slot."""
+        self._fmt.clear_slot(container, int(index))
+        self.fields = self._fmt.fields()
+
+    def item_lists(self) -> list:
+        """See _Format.item_lists: [] for a save that cannot be rewritten, or that keeps no such list."""
+        if self.read_only:
+            return []
+        try:
+            return self._fmt.item_lists() or []
+        except Exception:
+            return []
+
+    def add_row(self, container, ref, count: int) -> None:
+        """One more [object, count] row in the list *container* (item_lists' "box"): proved as add_entry is -
+        exactly one new value, the count, and every other value as it was."""
+        if self.read_only:
+            raise SaveEditorError(
+                "this save can be read but not rewritten safely",
+                "cheats.err_read_only")
+        self._proved_add(lambda: self._fmt.add_row(container, ref, int(count)),
+                         lambda: self._fmt.remove_row(container), None, int(count))
+
+    def row_counts(self, container) -> dict:
+        """{item key: label of its count} for the list *container* (item_lists' "box"); {} when unknown."""
+        fn = getattr(self._fmt, "row_counts", None)
+        try:
+            return fn(container) if fn else {}
+        except Exception:
+            return {}
+
+    def remove_row(self, container) -> None:
+        """Take back an add_row."""
+        self._fmt.remove_row(container)
+        self.fields = self._fmt.fields()
+
+    def _proved_add(self, do, undo, key, value) -> None:
+        from collections import Counter
+        before = [(f.label, f.kind, f.value) for f in self._fmt.fields()]
+        try:
+            do()
+        except Exception as e:
+            raise SaveEditorError(f"the new entry was refused: {e}", "cheats.err_add_refused") from e
+        try:
+            after = [(f.label, f.kind, f.value) for f in self._fmt.fields()]
+            new = Counter(after) - Counter(before)
+            if (Counter(before) - Counter(after)
+                    or len(after) != len(before) + 1
+                    or len(new) != 1):
+                raise SaveEditorError("adding it would change other values of the save")
+            (label, _kind, got), = new
+            # (a list's new item goes at its end: no key to look for in its name)
+            named = key is None or label.endswith(f".{key}") or label.endswith(f"[{key}]")
+            if not named or got != value:
+                raise SaveEditorError("the new entry did not come out as asked")
+            self._check_rebuild(after)
+        except Exception as e:
+            undo()
+            # (in the person's language for the window; the English reason stays in the log)
+            raise SaveEditorError(f"the new entry was refused: {e}", "cheats.err_add_refused") from e
+        self.fields = self._fmt.fields()
+
+    def remove_entry(self, container: tuple, key) -> None:
+        """Take back an add_entry (an Apply that failed after it): the document is as it was before."""
+        self._fmt.remove_entry(container, key)
+        self.fields = self._fmt.fields()
+
+    def _check_rebuild(self, expected: list) -> None:
+        """The bytes this document would write, read again by a fresh reader of its format: they must give back
+        exactly *expected* - ``(label, kind, value)`` of every value, in order."""
+        data = self._fmt.dump()
+        probe = type(self._fmt)()
+        for attr in ("source_path", "game_dir", "_password", "_iv"):
+            if hasattr(self._fmt, attr):
+                setattr(probe, attr, getattr(self._fmt, attr))
+        try:
+            probe.load(data)
+            again = [(f.label, f.kind, f.value) for f in probe.fields()]
+        except Exception as e:
+            raise SaveEditorError(f"the save would no longer read back ({e})") from e
+        # (as a whole, not in order: Ren'Py lists the new value where the stream puts it, this document at the end)
+        from collections import Counter
+        if len(again) != len(expected) or Counter(again) != Counter(expected):
+            raise SaveEditorError("the save would not read back as it was edited")
 
     def dirty_against_disk(self) -> bool:
         """Whether anything here differs from what is in the file.

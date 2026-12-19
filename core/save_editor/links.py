@@ -221,14 +221,28 @@ class FieldLinks:
             group = self._by_parent.get(obj)
             return (obj, group, True) if group and "." in obj else None
         anc = obj
+        entry = None                             # the list entry the object is (items.0), once climbed past
         for _ in range(_CLIMB):
             anc = _parent(anc)
             if not anc or "." not in anc:        # reached the namespace itself
                 return None
+            if entry is None and _last(anc).isdigit():
+                entry = anc
             group = self._by_parent.get(anc)
             if group:
-                return (anc, group, False) if len(group) <= _MAX_GROUP else None
+                if len(group) > _MAX_GROUP:
+                    return None
+                if self._things_under(anc) > 1:
+                    # Climbed out of the thing's own record into what holds MANY things: an inventory's own
+                    # money beside its list of items is no item's quantity. The thing is still an entry of
+                    # that list - with no number of its own - so its name still counts (see _build).
+                    return (entry, [], False) if entry else None
+                return (anc, group, False)
         return None
+
+    def _things_under(self, label: str) -> int:
+        """How many named objects (each with its own name / id rows) sit under *label*."""
+        return len({_parent(self._ids[k][0]) for k in self._ident_under.get(label, ())})
 
     def _names(self, k: int) -> list:
         """What id row *k*'s thing is called, best name first."""
@@ -268,6 +282,7 @@ class FieldLinks:
                         name, []).append((k, rec))
             # name -> every (place, how, tier) the lookup's entry is kept in
             places = {}
+            listed = {}                        # name -> an id row of a list's record that names it
             for per_name in by_list.values():
                 tier = self._tier(keys, per_name)
                 if tier is None:
@@ -275,6 +290,7 @@ class FieldLinks:
                 for name, recs in per_name.items():
                     e = keys[name]
                     for k, (_label, group, plain) in recs:
+                        listed.setdefault(name, k)
                         for j in group:
                             if j == e:
                                 continue
@@ -282,6 +298,10 @@ class FieldLinks:
                                     and _last(fields[j].label).lower() not in _QTY_NAMES:
                                 continue
                             places.setdefault(name, {}).setdefault(j, ("beside", tier, k))
+            # An entry kept nowhere else still IS a listed thing: it has no copy to point at, but it has a name
+            # (an inventory's items_amount.Chocolate is the Chocolate listed in its items).
+            for name in listed:
+                places.setdefault(name, {})
             for name, copies in places.items():
                 e = keys[name]
                 # member field index -> (how it is kept, tier, id row that names the thing)
@@ -289,7 +309,7 @@ class FieldLinks:
                 members.update({j: (how, tier, k) for j, (how, tier, k) in copies.items()})
                 # Call the thing by the richest name any copy gives it ("Item A", not just the id k1).
                 named_by = max((m[2] for m in members.values() if m[2] is not None),
-                               key=lambda k: len(self._names(k)), default=None)
+                               key=lambda k: len(self._names(k)), default=listed.get(name))
                 if named_by is not None:
                     t = len(self._things)
                     self._things.append((frozenset(self._names(named_by)), members))

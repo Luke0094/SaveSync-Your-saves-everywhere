@@ -1794,6 +1794,12 @@ QSplitter#folder_tree_splitter::handle:hover {
     background: transparent;
 }
 
+#active_game_path {
+    color: #8e8e9c;
+    font-size: 11px;
+    background: transparent;
+}
+
 /* Plain bordered panel — the activity list and the bar chart sit in one. */
 #panel_card {
     background: #111114;
@@ -2235,6 +2241,7 @@ PALETTE = {
     "text":            "#e8e8ea",   # primary text
     "text_secondary":  "#c8c8d0",   # secondary / subtitle
     "text_muted":      "#6b6b7a",   # muted labels
+    "text_reference":  "#8e8e9c",   # a reference beside a name (a path, a folder): a step under text_secondary
     "text_hint":       "#4a4a5a",   # hints, metadata
     "text_faint":      "#3a3a48",   # barely visible (timestamps, IDs)
     "text_disabled":   "#2a2a38",   # disabled / empty-state

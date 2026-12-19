@@ -1274,11 +1274,15 @@ def _forum_review_version_links(listing: str, base_url: str) -> list:
     once each, in the page's order, as ``(url, name, count)`` - the name and the
     number of reviews its row in the version menu gives ("v0.7.2", "4.1★ · 5"),
     "" / -1 when the link says neither. The versions the page itself says have
-    no reviews ("0 reviews") are left out."""
+    no reviews ("0 reviews") are left out.
+
+    Not only numbered versions: the reviews written for no version at all are a list
+    of their own, folded under "Older versions" as "Version not recorded"
+    (…/reviews/?version=none), whose fold shows its few most helpful and hides the rest."""
     found: dict = {}                   # N -> [url, name, count]
     empty: set = set()
     for m in re.finditer(
-            r'<a\b[^>]*\bhref=["\']([^"\']*/reviews/?\?(?:[^"\']*?&(?:amp;)?)?version=(\d+)[^"\']*)["\'][^>]*>([\s\S]*?)</a>',
+            r'<a\b[^>]*(?<![\w-])href=["\']([^"\']*/reviews/?\?(?:[^"\']*?&(?:amp;)?)?version=(\d+|none)\b[^"\']*)["\'][^>]*>([\s\S]*?)</a>',
             listing or "", re.IGNORECASE):
         n, inner = m.group(2), m.group(3)
         text = _decode_entities(re.sub(r'<[^>]+>', ' ', inner))
@@ -1329,8 +1333,9 @@ def _collect_forum_thread_reviews(listing: str, base_url: str) -> tuple:
             if key in seen:
                 continue
             seen.add(key)
-            if listed_in:
-                per_list[listed_in] = per_list.get(listed_in, 0) + 1
+            # (a card with no version pill at all is in the list of reviews written for no version: see
+            # _forum_review_version_links, ?version=none)
+            per_list[listed_in] = per_list.get(listed_in, 0) + 1
             if float(r.get("rating") or 0) > 0:
                 scores.append(float(r["rating"]))
             if len(keep) < _FORUM_THREAD_REVIEWS_MAX:
@@ -1351,7 +1356,8 @@ def _collect_forum_thread_reviews(listing: str, base_url: str) -> tuple:
             continue
         # A version whose reviews the page already shows, all of them (a thread
         # with few reviews, or one from before it had versions): nothing to fetch.
-        if list_name and list_count >= 0 and per_list.get(list_name, 0) >= list_count:
+        unversioned = re.search(r'[?&](?:amp;)?version=none\b', page_url) is not None
+        if list_name and list_count >= 0 and per_list.get("" if unversioned else list_name, 0) >= list_count:
             continue
         visited.add(page_url)
         page = _fetch_html(page_url)

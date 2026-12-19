@@ -207,7 +207,7 @@ class SyncWorker(QThread):
         from pathlib import Path
         from core.library import get_library
         from core.registry_saves import is_registry_path
-        from core.zip_guard import check_archive, member_refusal, write_member
+        from core.zip_guard import check_archive, keep_mtime, member_refusal, write_member
         e = get_library().get_by_id(self._game_id)
         if e is None:
             return
@@ -253,6 +253,7 @@ class SyncWorker(QThread):
                             target.parent.mkdir(parents=True, exist_ok=True)
                             tmp = target.with_name(target.name + ".restore_tmp")
                             write_member(z, n, tmp)
+                            keep_mtime(tmp, z.getinfo(n))       # (the save's own time, not now)
                             tmp.replace(target)
                             tmp = None
                             written += 1
@@ -1687,6 +1688,18 @@ class SyncOrchestrator(QObject):
             return None
         from core.backup import get_backup_manager
         rows = list(get_backup_manager().get_backups_for_game(game_id))
+        # A backup the player DOWNLOADED by hand from another folder (an archive's, a cloud-only row of the Backups page) carries that
+        # folder in cloud_metadata["remote_folder"], and one an archive handed over to the game carries it in "adopted_from": finding
+        # its id there is where it came from, not a sign that this game's folder moved. Counted, those rows made such a download read
+        # as "another PC renamed this game" - with no rename anywhere.
+        def _own(b) -> bool:
+            meta = getattr(b, "cloud_metadata", None) or {}
+            for key in ("remote_folder", "adopted_from"):
+                src = (meta.get(key) or "").strip()
+                if src and src.lower() != current_folder.lower():
+                    return False
+            return True
+        rows = [b for b in rows if _own(b)]
         local_ids = {b.backup_id for b in rows}
         if not local_ids:
             return None
@@ -1695,6 +1708,13 @@ class SyncOrchestrator(QObject):
             mine = get_machine_id()
         except Exception:
             mine = ""
+        try:
+            from core.library import get_library as _gl
+            _e = _gl().get_by_id(game_id)
+            known_names = {n.strip().lower() for n in ([_e.name] + list(_e.name_history or []))
+                           if isinstance(n, str) and n.strip()} if _e is not None else set()
+        except Exception:
+            known_names = set()
         for p in self.get_connected_providers():
             # A game that never published to this provider has no folder there
             # to have lost — same test sync_backups uses for "history exists".
@@ -1731,8 +1751,12 @@ class SyncOrchestrator(QObject):
                            key=lambda e: e.get("created_at") or "", reverse=True)
             others = [e for e in named if e.get("machine_id") != mine]
             pick = (others or named or [None])[0]
-            return {"folder": folder, "name": (pick or {}).get("game_name") or folder,
-                    "provider": p.PROVIDER_ID}
+            new_name = (pick or {}).get("game_name") or folder
+            if new_name.strip().lower() in known_names:
+                # It still carries a name this game has (had): no other PC renamed anything - the same data simply sits in a second
+                # folder. Saying "renamed to <the same name>" would be the false notice.
+                continue
+            return {"folder": folder, "name": new_name, "provider": p.PROVIDER_ID}
         return None
 
     def cloud_name_folders(self, base_folder: str) -> list[str]:

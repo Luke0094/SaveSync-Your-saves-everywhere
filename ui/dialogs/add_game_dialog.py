@@ -44,6 +44,17 @@ from ui.widgets.path_row import PathRow
 from ui.dialogs.detect_worker import DetectWorker
 
 
+
+# The Overview's cover preview (logical px, scaled for the screen): as tall as the name, ID and developer fields
+# beside it, 16:10 like most store art.
+_PREVIEW_W, _PREVIEW_H = 176, 110
+
+
+def _tab_text(text: str) -> str:
+    """*text* as a tab shows it: a lone "&" is a tab's keyboard shortcut marker, so it is doubled to be shown."""
+    return str(text or "").replace("&", "&&")
+
+
 class IgnoredPathsDialog(QDialog):
     """Lets the user review and restore save paths that were permanently
     deleted (trash icon) during a post-game-exit save confirmation
@@ -267,7 +278,7 @@ class _ExeVersionMenuRow(QWidget):
     delete_requested = Signal()
     split_requested = Signal()
 
-    def __init__(self, version: str, path: str, is_primary: bool, parent=None):
+    def __init__(self, version: str, path: str, is_primary: bool, parent=None, read_only: bool = False):
         super().__init__(parent)
         # A bare QWidget does not paint its own QSS `background` at all
         # without this — confirmed that's exactly why the row rendered as
@@ -283,7 +294,9 @@ class _ExeVersionMenuRow(QWidget):
         # QSS :hover pseudo-state, for the same reason.
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setObjectName("exe_version_menu_row")
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        # read_only: a game not installed on this PC - its versions are listed to be seen, none applied, split
+        # off or removed from here.
+        self.setCursor(Qt.CursorShape.ArrowCursor if read_only else Qt.CursorShape.PointingHandCursor)
         self._is_primary = is_primary
         self._version = version
         self._path = path
@@ -307,6 +320,8 @@ class _ExeVersionMenuRow(QWidget):
         if is_primary:
             self._check = QLabel("✓")
             row.addWidget(self._check)
+        elif read_only:
+            pass
         else:
             from PySide6.QtWidgets import QToolButton
             # 🔀 before the trash: this version was added by mistake and is
@@ -408,6 +423,64 @@ class _ExeVersionMenuRow(QWidget):
         super().mouseReleaseEvent(event)
 
 
+class _PathGroupHeader(QFrame):
+    """The heading over the save FILES of one folder in "Your save folders" (see
+    AddGameDialog._regroup_paths): the folder, a tick that is the whole set's, the
+    folder's 📂, and ✕ for all its files. The files are rows of their own under it."""
+    toggled_all = Signal(bool)
+    remove_all = Signal()
+
+    def __init__(self, folder: str, parent=None):
+        super().__init__(parent)
+        self.setObjectName("path_group_hdr")
+        self._folder = folder
+        line = QHBoxLayout(self)
+        line.setContentsMargins(10, 8, 10, 0)
+        line.setSpacing(8)
+        self.checkbox = ElidedCheckBox(f"\U0001f4c1 {folder}")
+        self.checkbox.setTooltipSuffix(t('add_game.file_group_tip'))
+        self.checkbox.setObjectName("path_row_cb")
+        # (the state is set from the files' own ticks: a click sets them all, see _on_click)
+        self.checkbox.clicked.connect(self._on_click)
+        line.addWidget(self.checkbox, 1)
+        _btn = scaled(24, self, min_px=22)
+        from PySide6.QtWidgets import QToolButton
+        open_btn = QToolButton()
+        open_btn.setText("\U0001f4c2")
+        open_btn.setToolTip(t('add_game.open_folder'))
+        open_btn.setFixedSize(_btn, _btn)
+        open_btn.clicked.connect(lambda: open_in_file_manager(self._folder))
+        line.addWidget(open_btn)
+        self._rm_btn = QToolButton()
+        self._rm_btn.setText("\u2715")
+        self._rm_btn.setToolTip(t('auto_scan.remove_file_group'))
+        self._rm_btn.setFixedSize(_btn, _btn)
+        self._rm_btn.clicked.connect(self.remove_all.emit)
+        line.addWidget(self._rm_btn)
+
+    def _on_click(self, _checked=False):
+        # All of them ticked → all off; otherwise (none, or only some) → all on.
+        on = self.checkbox.checkState() != Qt.CheckState.Unchecked
+        self.toggled_all.emit(on)
+
+    def show_state(self, states: list) -> None:
+        self.checkbox.blockSignals(True)
+        if all(states):
+            self.checkbox.setCheckState(Qt.CheckState.Checked)
+        elif any(states):
+            self.checkbox.setTristate(True)
+            self.checkbox.setCheckState(Qt.CheckState.PartiallyChecked)
+        else:
+            self.checkbox.setCheckState(Qt.CheckState.Unchecked)
+        if all(states) or not any(states):
+            self.checkbox.setTristate(False)
+        self.checkbox.blockSignals(False)
+
+    def set_read_only(self, on: bool) -> None:
+        self.checkbox.setEnabled(not on)
+        self._rm_btn.setVisible(not on)
+
+
 class AddGameDialog(SearchFlowMixin, QDialog):
     game_added = Signal(object)   # GameEntry
     # An edit changed what the game's backups are made of (save paths, ticked
@@ -445,6 +518,11 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         # A game that is not installed (core.archive_games.ArchivedGame): the dialog edits its card beside its
         # saves, and Save writes that and nothing else - see _save_archived_card.
         self._archived = archived
+        # A game that is not installed on this PC is LOOKED AT here, not set up: its executable and versions, save
+        # folders, ignored paths, detection and backup settings are shown and locked (_apply_read_only_lock) - none
+        # of them means anything on a PC where the game is not, and switching version from here asked to copy saves
+        # between folders and rewrote the card's save folders. Title, pictures, tags, description stay editable.
+        self._read_only = archived is not None
         self._detect_worker: Optional[DetectWorker] = None
         self._detection_in_progress = False
         self._cancel_event = threading.Event()
@@ -545,7 +623,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         # arriving while add/edit was open couldn't be clicked (see the
         # same rule in ui/modal_helpers.py).
         self.setWindowModality(Qt.WindowModality.WindowModal)
-        self.setAcceptDrops(True)
+        self.setAcceptDrops(not self._read_only)      # (a dropped program would set the executable)
 
         # Shell only (title + chrome). Form sections + populate run as
         # QTimer chunks after show — same idea as library / save-editor rows.
@@ -818,6 +896,34 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         self._stop_deferred_busy()
         if hasattr(self, "_add_btn"):
             self._add_btn.setEnabled(True)
+        self._apply_read_only_lock()
+
+    _READ_ONLY_WIDGETS = ("_detect_btn", "_extended_scan_btn", "_manual_path", "_add_path_btn", "_browse_save_btn",
+                          "_manage_ignored_btn", "_auto_backup_cb", "_backup_interval_spin", "_exe_add_btn")
+
+    def _apply_read_only_lock(self) -> None:
+        """Lock what a game that is not installed here cannot have changed (see self._read_only). Called again
+        wherever the dialog re-enables one of these on its own, so the lock holds."""
+        if not getattr(self, "_read_only", False):
+            return
+        tip = t('add_game.not_installed_locked')
+        for name in self._READ_ONLY_WIDGETS:
+            w = getattr(self, name, None)
+            if w is None:
+                continue
+            try:
+                w.setEnabled(False)
+                w.setToolTip(tip)
+            except RuntimeError:
+                pass
+        exe_edit = getattr(self, "_exe_edit", None)
+        if exe_edit is not None:
+            # Read-only, not disabled: the ▾ that lists the versions sits on the field and must stay usable.
+            exe_edit.setReadOnly(True)
+            exe_edit.setToolTip(tip)
+        if hasattr(self, "_paths_layout"):
+            for row in self._path_rows():
+                row.set_read_only(True)
 
 
     def _populate_entry_fields(self, entry: GameEntry):
@@ -827,6 +933,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         self._launch_targets_at_open = {
             (x or "").strip().casefold() for x in (entry.exe_path, entry.appid) if x}
         self._version_overrides = dict(getattr(entry, "version_overrides", None) or {})
+        self._update_watch_wanted = bool((getattr(entry, "update_watch", None) or {}).get("on"))
         self._exe_edit.blockSignals(True)
         self._name_edit.setText(self._clean_tag(entry.name))
         from core.resolvers import is_launcher_url as _is_lurl_edit
@@ -968,8 +1075,35 @@ class AddGameDialog(SearchFlowMixin, QDialog):
                 self._auto_detect_image(exe_path)
 
     def _build_sections(self):
-        """Yield between major form sections so the event loop can paint."""
-        layout = self._body_layout
+        """Yield between major form sections so the event loop can paint.
+
+        The sections sit in tabs, each built where it always was and only put on its own page: the game at a
+        glance, where it is installed and what of it is backed up, its reviews, and the games like it."""
+        from PySide6.QtWidgets import QTabWidget
+
+        def _page():
+            page = QWidget()
+            page.setObjectName("transparent_bg")
+            lay = QVBoxLayout(page)
+            lay.setContentsMargins(0, scaled(8, self), 0, 0)
+            lay.setSpacing(8)
+            return page, lay
+
+        self._tabs = QTabWidget()
+        self._tabs.setObjectName("add_game_tabs")
+        self._tabs.setDocumentMode(True)
+        self._tab_overview, overview = _page()
+        self._tab_saves, saves = _page()
+        self._tab_reviews, reviews_page = _page()
+        self._tab_recs, recs_page = _page()
+        # ("&" doubled: a tab's text takes a lone one as its keyboard shortcut - "Install & saves" read "Install _saves")
+        self._tabs.addTab(self._tab_overview, _tab_text(t("add_game.tab_overview")))
+        self._tabs.addTab(self._tab_saves, _tab_text(t("add_game.tab_saves")))
+        self._tabs.addTab(self._tab_reviews, _tab_text(t("add_game.tab_reviews")))
+        self._tabs.addTab(self._tab_recs, _tab_text(t("add_game.tab_recs")))
+        self._tabs.currentChanged.connect(self._on_tab_changed)
+        self._body_layout.addWidget(self._tabs, 1)
+        layout = overview
         top_row = QHBoxLayout()
         top_row.setSpacing(16)
 
@@ -983,7 +1117,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
 
         from ui.styles.arrow_icons import chevron_button_style as _chevron_btn
         self._img_prev_btn = QPushButton("")
-        self._img_prev_btn.setFixedSize(scaled(22, self), scaled(56, self))
+        self._img_prev_btn.setFixedSize(scaled(22, self), scaled(_PREVIEW_H, self))
         self._img_prev_btn.setToolTip(t('add_game.previous_image'))
         self._img_prev_btn.setStyleSheet(
             _chevron_btn("left", extra=f"border-color:{palette('border_hover')};")
@@ -992,7 +1126,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         self._img_prev_btn.clicked.connect(self._prev_image)
 
         self._img_preview_container = QFrame()
-        _pw, _ph = scaled(90, self), scaled(56, self)
+        _pw, _ph = scaled(_PREVIEW_W, self), scaled(_PREVIEW_H, self)
         self._img_preview_container.setFixedSize(_pw, _ph)
         self._img_preview_container.setObjectName("img_preview_frame")
         # Use a QStackedLayout so the trash icon overlays the preview
@@ -1024,7 +1158,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         img_preview_layout.setCurrentIndex(1)
 
         self._img_next_btn = QPushButton("")
-        self._img_next_btn.setFixedSize(scaled(22, self), scaled(56, self))
+        self._img_next_btn.setFixedSize(scaled(22, self), scaled(_PREVIEW_H, self))
         self._img_next_btn.setToolTip(t('add_game.next_image') if t('add_game.next_image') != 'add_game.next_image' else "Next image")
         self._img_next_btn.setStyleSheet(
             _chevron_btn("right", extra=f"border-color:{palette('border_hover')};")
@@ -1058,6 +1192,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         img_col.addLayout(img_nav_row)
         img_col.addWidget(self._img_counter)
         img_col.addLayout(img_btn_row)
+        img_col.addStretch(1)          # (the counter and the buttons stay under the picture)
         top_row.addLayout(img_col)
 
         # Detected images list for navigation
@@ -1245,7 +1380,8 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         # per-row action INSIDE the ▾ menu now (see _show_exe_version_menu),
         # not a second control elsewhere the eye has to find separately.
         exe_col.addLayout(exe_row)
-        right_col.addLayout(exe_col)
+        # (on the install & saves page, above the save folders: see the Save paths section below)
+        self._exe_col_layout = exe_col
         self._refresh_exe_version_controls()
         self._update_exe_version_label()
 
@@ -1261,6 +1397,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         self._appid_edit.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         appid_row.addWidget(self._appid_edit, 1)
+        self._appid_edit.textChanged.connect(lambda _t: self._sync_update_watch_cb())
         right_col.addWidget(appid_lbl)
         right_col.addLayout(appid_row)
         # Extra vertical space goes below the identity block, never into it.
@@ -1393,8 +1530,37 @@ class AddGameDialog(SearchFlowMixin, QDialog):
 
         store_col.addLayout(url_row)
 
-        meta_row.addLayout(dev_col, 1)
-        meta_row.addLayout(year_col, 1)
+        # Developer and year beside the cover, under the game ID; the store links on a row of their own, full
+        # width - its chips and the field to add one need the room.
+        dev_year_row = QHBoxLayout()
+        dev_year_row.setSpacing(10)
+        dev_year_row.addLayout(dev_col, 3)
+        dev_year_row.addLayout(year_col, 1)
+        right_col.insertLayout(right_col.count() - 1, dev_year_row)
+        # The game's rating, in stars, under them: the average of its reviews (the Reviews tab has them all, and
+        # the link beside the stars goes there).
+        from ui.widgets.rating import StarRating
+        rating_row = QHBoxLayout()
+        rating_row.setSpacing(8)
+        self._overview_stars = StarRating(0.0, star_size=14, font_size=12)
+        rating_row.addWidget(self._overview_stars)
+        self._overview_rating_lbl = QLabel("")
+        self._overview_rating_lbl.setObjectName("review_when")
+        rating_row.addWidget(self._overview_rating_lbl)
+        self._overview_reviews_link = QPushButton(t("add_game.see_reviews"))
+        self._overview_reviews_link.setObjectName("link_btn")
+        self._overview_reviews_link.setFlat(True)
+        self._overview_reviews_link.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._overview_reviews_link.setStyleSheet(
+            f"QPushButton{{background:transparent;border:none;color:{palette('accent')};padding:0 2px;"
+            f"font-size:{scaled(11, self)}px;}}QPushButton:hover{{text-decoration:underline;}}")
+        self._overview_reviews_link.clicked.connect(
+            lambda: self._tabs.setCurrentWidget(self._tab_reviews) if hasattr(self, "_tabs") else None)
+        rating_row.addWidget(self._overview_reviews_link)
+        rating_row.addStretch(1)
+        right_col.insertLayout(right_col.count() - 1, rating_row)
+        self._sync_overview_rating()
+        store_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         meta_row.addWidget(store_host, 1)
         layout.addLayout(meta_row)
 
@@ -1404,9 +1570,6 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         yield
 
         # ── Description + Category ────────────────────────────────────────────
-        desc_cat_row = QHBoxLayout()
-        desc_cat_row.setSpacing(12)
-
         # Description
         desc_col = QVBoxLayout()
         desc_col.setSpacing(4)
@@ -1414,20 +1577,19 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         desc_lbl.setObjectName("form_field_lbl")
         self._desc_edit = QTextEdit()
         self._desc_edit.setPlaceholderText(t("library.description_placeholder"))
-        self._desc_edit.setFixedHeight(scaled(60, self))
+        # (the page's last field: it takes the height the others leave, never less than a few lines)
+        self._desc_edit.setMinimumHeight(scaled(96, self))
+        self._desc_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._desc_edit.setStyleSheet(
             f"QTextEdit{{background:{palette('bg_input')};color:{palette('text')};"
             f"border:1px solid {palette('border')};border-radius:4px;padding:4px;font-size:{scaled(12, self)}px;}}"
         )
         desc_col.addWidget(desc_lbl)
-        desc_col.addWidget(self._desc_edit)
-        desc_cat_row.addLayout(desc_col, 2)
+        desc_col.addWidget(self._desc_edit, 1)
 
         # Reviews and folder, in that order: the button sits level with the
         # description beside it, and the folder picker — which carries its own
         # label — reads better underneath than squeezed between the two.
-        cat_col = QVBoxLayout()
-        cat_col.setSpacing(4)
 
         # Reviews live in their own window: a rating, who wrote it and the
         # text of it need far more room than this form has, and there can be
@@ -1447,7 +1609,9 @@ class AddGameDialog(SearchFlowMixin, QDialog):
             f"border-color:{palette('accent')};color:{palette('accent')};}}"
         )
         self._reviews_btn.clicked.connect(self._open_reviews)
-        cat_col.addWidget(self._reviews_btn)
+        # (on the reviews page, above the reviews themselves: see _build_reviews_page)
+        self._reviews_page_layout = reviews_page
+        self._recs_page_layout = recs_page
 
         cat_lbl = QLabel(t("library.category"))
         cat_lbl.setObjectName("form_field_lbl")
@@ -1456,12 +1620,12 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         self._category_combo.setSizePolicy(
             QSizePolicy.Policy.MinimumExpanding, QSizePolicy.Policy.Fixed)
         self._populate_category_combo()
-        cat_col.addWidget(cat_lbl)
-        cat_col.addWidget(self._category_combo)
-        cat_col.addStretch()
-        desc_cat_row.addLayout(cat_col, 1)
-
-        layout.addLayout(desc_cat_row)
+        cat_row = QHBoxLayout()
+        cat_row.setSpacing(8)
+        cat_row.addWidget(cat_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        cat_row.addWidget(self._category_combo, 0, Qt.AlignmentFlag.AlignVCenter)
+        cat_row.addStretch(1)
+        # (laid out after the tags: store, tags, folder, then the description filling the rest)
 
         # ── Tags ──────────────────────────────────────────────────────────────
         tag_lbl = QLabel(t("library.tags"))
@@ -1577,10 +1741,30 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         self._languages: list[str] = []
 
         layout.addLayout(tag_row)
-
-        sep2 = QFrame(); sep2.setFrameShape(QFrame.Shape.HLine)
-        layout.addWidget(sep2)
+        layout.addSpacing(scaled(2, self))
+        layout.addLayout(cat_row)
+        layout.addLayout(desc_col, 1)
         yield
+
+        # ── Install & saves page: the program, then the save paths ───────────
+        layout = saves
+        layout.addLayout(self._exe_col_layout)
+        # "Keep me posted": measured against the version beside the program, so it sits right under it
+        # (core.update_watch). Usable once a version is shown and the game has a page to look at.
+        self._update_watch_cb = QCheckBox(t("add_game.update_watch"))
+        self._update_watch_cb.toggled.connect(lambda _on: self._sync_update_watch_cb())
+        # ...and beside it, a look now: the same pages (the forum too, as from the card's menu), with the version and
+        # links as they are in this window - saved or not.
+        _uw_row = QHBoxLayout()
+        _uw_row.addWidget(self._update_watch_cb, 1)
+        self._update_check_btn = QPushButton(t("add_game.update_check"))
+        self._update_check_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._update_check_btn.clicked.connect(lambda: self._check_update_now())
+        _uw_row.addWidget(self._update_check_btn)
+        layout.addLayout(_uw_row)
+        _exe_sep = QFrame()
+        _exe_sep.setFrameShape(QFrame.Shape.HLine)
+        layout.addWidget(_exe_sep)
 
         # ── Save paths ────────────────────────────────────────────────────────
         # Label left, compact Detect / Extended scan on the right (same row).
@@ -1685,6 +1869,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
                       policy_v=QSizePolicy.Policy.Fixed)
         add_path_btn.setToolTip(t('add_game.add_path_manually'))
         add_path_btn.clicked.connect(self._add_manual_path)
+        self._add_path_btn = add_path_btn
         browse_save = QPushButton(t("add_game.browse"))
         _br_w = scaled(80, self, min_px=72)
         browse_save.setFixedWidth(_br_w)
@@ -1692,6 +1877,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
                       policy_h=QSizePolicy.Policy.Fixed,
                       policy_v=QSizePolicy.Policy.Fixed)
         browse_save.clicked.connect(self._browse_save)
+        self._browse_save_btn = browse_save
         manual_row.addWidget(self._manual_path, 1)
         manual_row.addWidget(add_path_btn)
         manual_row.addWidget(browse_save)
@@ -1724,6 +1910,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
             policy_h=QSizePolicy.Policy.Minimum,
             policy_v=QSizePolicy.Policy.Fixed)
         manage_ignored_btn.clicked.connect(self._open_ignored_paths_dialog)
+        self._manage_ignored_btn = manage_ignored_btn
         ignored_row.addWidget(self._ignored_paths_count_lbl, 1)
         ignored_row.addWidget(manage_ignored_btn)
         _ig_vbox.addLayout(ignored_row)
@@ -1743,7 +1930,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         status_row = QHBoxLayout()
         status_row.addWidget(self._status_lbl, 1)
         status_row.addWidget(self._search_progress)
-        layout.addLayout(status_row)
+        # (under the tabs, above the buttons: it speaks for every page - see the bottom buttons)
         self._status_row = status_row       # (the "Verify manually" offer goes beside the status: search_flow)
         yield
 
@@ -1778,6 +1965,10 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         backup_row.addWidget(self._backup_interval_spin)
         backup_row.addStretch()
         layout.addLayout(backup_row)
+        layout.addStretch(1)
+
+        self._build_reviews_page()
+        self._build_recs_page()
 
         # Bottom buttons
         btn_row = QHBoxLayout()
@@ -1790,7 +1981,8 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         self._add_btn.clicked.connect(self._add_game)
         btn_row.addWidget(cancel_btn)
         btn_row.addWidget(self._add_btn)
-        # Footer always reachable under the form (no outer body scroll).
+        # Footer always reachable under the form (no outer body scroll): the status line, then the buttons.
+        self._root_layout.addLayout(self._status_row)
         self._root_layout.addLayout(btn_row)
         # Last section — StopIteration ends the async pump.
 
@@ -1843,6 +2035,8 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         return best
 
     def _open_ignored_paths_dialog(self):
+        if getattr(self, "_read_only", False):
+            return                              # (a game not installed here: see _read_only)
         gid = self._editing_entry.id if self._editing_entry else ""
         gname = (self._editing_entry.name if self._editing_entry
                  else self._name_edit.text().strip())
@@ -2552,7 +2746,8 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         try:
             px = viewer_pixmap(path)
             if not px.isNull():
-                px = scaled_for_screen(px, 90, 56)
+                px = scaled_for_screen(px, self._img_preview_container.width(),
+                                       self._img_preview_container.height())
                 self._img_preview.setPixmap(px)
                 self._img_preview.setText("")
                 return
@@ -2662,6 +2857,8 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         """'+' next to the exe Browse button — plain Browse when there's
         nothing to branch on yet; once a path is already set, a choice
         between tracking a second version and replacing the current one."""
+        if getattr(self, "_read_only", False):
+            return                              # (a game not installed here: see _read_only)
         has_exe = bool(self._exe_edit.text().strip())
         can_merge = self._can_merge()
         if not has_exe and not can_merge:
@@ -2791,8 +2988,15 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         for path, label in paths:
             is_primary = bool(primary) and path.casefold() == primary.casefold()
             version = self._exe_version_display_label(path, label)
-            row = _ExeVersionMenuRow(version, path, is_primary=is_primary, parent=menu)
+            read_only = getattr(self, "_read_only", False)
+            row = _ExeVersionMenuRow(version, path, is_primary=is_primary, parent=menu, read_only=read_only)
             row.setToolTip(path)
+            if read_only:
+                # (only shown: choosing a version here asked to copy saves between its folders and rewrote the card)
+                action = QWidgetAction(menu)
+                action.setDefaultWidget(row)
+                menu.addAction(action)
+                continue
             # Every row applies — the one that is already the primary too: a
             # game can be on one version while its save folders still name
             # another (a version registered from the overlay moves them), and
@@ -2817,6 +3021,8 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         field (_on_exe_changed) reacts exactly as it would to the field
         being retyped by hand, and Save's own exe-path-change handling
         (rebasing save_paths, etc.) takes it from there."""
+        if getattr(self, "_read_only", False):
+            return                              # (a game not installed here: see _read_only)
         old_primary = self._exe_edit.text().strip()
         if old_primary and old_primary.casefold() == path.casefold():
             # Already the version in use: only its save folders may lag behind.
@@ -2857,6 +3063,8 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         read and hashed, which takes a while for big saves - so that is done on a thread of its own (the
         rows say "checking" meanwhile) and the rest, the question included, follows on this one
         (_finish_staging)."""
+        if getattr(self, "_read_only", False):
+            return                              # (a game not installed here: see _read_only)
         from core.library import path_has_content
         entry = self._editing_entry
         self._switch_gen += 1
@@ -2959,17 +3167,25 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         (a profile folder) stays as it is, and so does one that is only near a
         version (a shared parent) unless the folder it would become exists.
         True when a row moved."""
+        if getattr(self, "_read_only", False):
+            return False                        # (a game not installed here: see _read_only)
         from core.library import rebase_path_for_new_exe
         primary = self._exe_edit.text().strip()
         if not primary:
             return False
         moved = False
+        # An unticked row is not followed onto the version picked: it is another version's own save folder kept on the
+        # list (see _replace_path_row), or one the player left out - moving it would only drag that choice along.
+        unticked = {w._path for w in self._path_rows() if not w.is_checked()}
+        from core.save_detector import path_identity as _pid
         for p in list(self._save_paths):
+            if p in unticked:
+                continue
             for version in list(self._exe_versions):
                 if version.casefold() == primary.casefold():
                     continue
                 hit = rebase_path_for_new_exe(version, primary, p)
-                if hit is None or hit[0] == p:
+                if hit is None or hit[0] == p or _pid(hit[0]) == _pid(p):
                     continue
                 try:
                     inside = Path(version).resolve().parent in Path(p).resolve().parents \
@@ -2994,19 +3210,30 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         if row is None:
             return
         checked, detected = row.is_checked(), bool(row.property("detected"))
-        self._paths_layout.removeWidget(row)
-        row.deleteLater()
-        if old in self._save_paths:
-            self._save_paths.remove(old)
-        already = new in self._save_paths
-        if not already:
+        # The folder of the version being left STAYS on the list, unticked: each version keeps its own save
+        # folder (the row's version badge says whose), only the one in use is backed up, and switching back
+        # ticks it again. Removed, as it was, a version's save folder was lost at the first switch.
+        if version_folder_kept := bool(self._exe_versions):
+            row.set_checked(False)
+        else:
+            self._paths_layout.removeWidget(row)
+            row.deleteLater()
+            if old in self._save_paths:
+                self._save_paths.remove(old)
+        # (the same folder however it is written - slashes, case: a version's folder already listed is that row)
+        from core.save_detector import path_identity as _pid
+        listed = next((x for x in self._save_paths if _pid(x) == _pid(new)), None)
+        already = listed is not None
+        if already:
+            new = listed
+        else:
             self._add_path(new, detected=detected)
-            added = next((w for i in range(self._paths_layout.count())
-                          if isinstance(w := (self._paths_layout.itemAt(i).widget()
-                                              if self._paths_layout.itemAt(i) else None), PathRow)
-                          and w._path == new), None)
-            if added is not None and not checked:
-                added.set_checked(False)
+        added = next((w for i in range(self._paths_layout.count())
+                      if isinstance(w := (self._paths_layout.itemAt(i).widget()
+                                          if self._paths_layout.itemAt(i) else None), PathRow)
+                      and w._path == new), None)
+        if added is not None and (not already or (version_folder_kept and checked)):
+            added.set_checked(checked)
         # Where it started, whatever it went through on the way.
         origin = next((o for o, cur in self._ui_moved.items() if cur == old), old)
         if new == origin:
@@ -3015,6 +3242,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
             self._ui_moved[origin] = new
         if chain:
             self._ui_chains[new] = chain
+        self._regroup_paths()
         self._paths_empty_lbl.setVisible(not self._save_paths)
 
     def _apply_exe_split(self, path: str):
@@ -3022,6 +3250,8 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         staged to become a library card of its own when the dialog is saved
         (see _create_split_entries). Nothing happens before Save — cancelling
         the dialog leaves the version where it was."""
+        if getattr(self, "_read_only", False):
+            return                              # (a game not installed here: see _read_only)
         label = self._exe_versions.get(path, "")
         self._exe_versions = {
             p: lbl for p, lbl in self._exe_versions.items()
@@ -3065,6 +3295,8 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         primary (its row has no trash icon at all; remove_exe_version
         can't touch it anyway, see its own docstring — replacing it is
         what Overwrite, not deletion, is for)."""
+        if getattr(self, "_read_only", False):
+            return                              # (a game not installed here: see _read_only)
         self._exe_versions = {
             p: lbl for p, lbl in self._exe_versions.items()
             if p.casefold() != path.casefold()
@@ -3072,6 +3304,8 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         self._refresh_exe_version_controls()
 
     def _browse_exe(self, start_dir: str = ""):
+        if getattr(self, "_read_only", False):
+            return                              # (a game not installed here: see _read_only)
         # Qt widget dialog, ONE window: a folder shortcut navigates in place
         # (see _ExePickerDialog) — reopening a fresh native dialog per hop
         # lost the navigation history ("back" stopped working).
@@ -3149,6 +3383,8 @@ class AddGameDialog(SearchFlowMixin, QDialog):
             event.acceptProposedAction()
 
     def dropEvent(self, event):
+        if getattr(self, "_read_only", False):
+            return                              # (a game not installed here: see _read_only)
         urls = [u for u in event.mimeData().urls() if u.isLocalFile()]
         if not urls:
             return
@@ -3245,6 +3481,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         if hasattr(self, "_extended_scan_btn"):
             if busy or self._detection_in_progress:
                 self._extended_scan_btn.setEnabled(False)
+        self._apply_read_only_lock()
 
     def _find_game_by_launcher(self, url: str = "", appid: str = ""):
         """Library entry already registered for this launcher URL / appid.
@@ -3494,6 +3731,138 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         self._exe_version_lbl.setVisible(True)
         self._set_version_tooltip(typed, detected)
         self._fit_exe_version_width()
+        self._sync_update_watch_cb()
+
+    def _shown_version(self) -> str:
+        if not hasattr(self, "_exe_version_lbl"):
+            return ""
+        return self._exe_version_lbl.text().strip()
+
+    def _sync_update_watch_cb(self):
+        """The "keep me posted" box: enabled with a version to measure against and a page to look at; its tick
+        follows the player's wish (kept while it is disabled, so a version typed again brings it back)."""
+        cb = getattr(self, "_update_watch_cb", None)
+        if cb is None:
+            return
+        from types import SimpleNamespace
+        from core import update_watch
+        if cb.isEnabled():
+            self._update_watch_wanted = cb.isChecked()
+        probe = SimpleNamespace(store_url=", ".join(getattr(self, "_store_urls", []) or []),
+                                appid=self._appid_edit.text().strip() if hasattr(self, "_appid_edit") else "",
+                                exe_path=self._exe_edit.text().strip() if hasattr(self, "_exe_edit") else "")
+        has_version = bool(self._shown_version())
+        has_page = update_watch.checkable(probe)
+        usable = has_version and has_page and getattr(self, "_archived", None) is None
+        cb.blockSignals(True)
+        cb.setEnabled(usable)
+        cb.setChecked(usable and bool(getattr(self, "_update_watch_wanted", False)))
+        cb.blockSignals(False)
+        btn = getattr(self, "_update_check_btn", None)
+        if btn is not None:
+            looking = bool(getattr(self, "_update_check_running", False))
+            btn.setEnabled(usable and not looking)
+            btn.setText(t("add_game.update_checking") if looking else t("add_game.update_check"))
+            btn.setToolTip(t("add_game.update_check_tip") if usable else
+                           t("add_game.update_watch_need_version") if not has_version else
+                           t("add_game.update_watch_need_page"))
+        if not has_version:
+            cb.setToolTip(t("add_game.update_watch_need_version"))
+        elif not has_page:
+            cb.setToolTip(t("add_game.update_watch_need_page"))
+        else:
+            cb.setToolTip(t("add_game.update_watch_tip"))
+
+    def _staged_update_watch(self, entry) -> dict:
+        """*entry*'s update_watch with the box's answer in it (core.update_watch.with_opt_in). Taken from the game
+        as the library holds it now, not as this window found it: a look made while the window was open (from its
+        button, or the library's own) wrote what it read there, and saving the window must not undo it."""
+        from core import update_watch
+        gid = getattr(entry, "id", "") or ""
+        if gid and self._editing_entry is not None:
+            try:
+                from core.library import get_library
+                live = get_library().get_by_id(gid)
+            except Exception:
+                live = None
+            if live is not None and isinstance(getattr(live, "update_watch", None), dict):
+                entry.update_watch = dict(live.update_watch)
+        cb = getattr(self, "_update_watch_cb", None)
+        if cb is None:
+            return dict(getattr(entry, "update_watch", None) or {})
+        on = cb.isEnabled() and cb.isChecked()
+        before = update_watch.is_watched(entry)
+        out = update_watch.with_opt_in(entry, on)
+        if on != before:
+            # (switched on: the first look is due now, and takes the pages as they are; off: nothing left to plan)
+            try:
+                update_watch.forget(getattr(entry, "id", ""))
+            except Exception:
+                pass
+        return out
+
+    def _update_snapshot(self) -> dict:
+        """The game as a look needs it (core.update_watch.snapshot), from this window's fields."""
+        from types import SimpleNamespace
+        from core import update_watch
+        gid = self._editing_entry.id if self._editing_entry else ""
+        holder = SimpleNamespace(update_watch=dict(getattr(self._editing_entry, "update_watch", None) or {}))
+        if gid:
+            try:
+                from core.library import get_library
+                live = get_library().get_by_id(gid)
+                if live is not None:
+                    holder.update_watch = dict(getattr(live, "update_watch", None) or {})
+            except Exception:
+                pass
+        return {"id": gid or "new", "name": self._name_edit.text().strip(),
+                "store_url": ", ".join(getattr(self, "_store_urls", []) or []),
+                "appid": self._appid_edit.text().strip() if hasattr(self, "_appid_edit") else "",
+                "exe_path": self._exe_edit.text().strip() if hasattr(self, "_exe_edit") else "",
+                "version": self._shown_version(), "watch": update_watch.watch_of(holder)}
+
+    def _check_update_now(self, browser: bool = False):
+        """The button's look at the game's pages, on a thread; the answer comes back to _on_update_checked."""
+        from ui.update_watch_runner import UpdateWatchRunner
+        if getattr(self, "_update_check_running", False):
+            return
+        runner = getattr(self, "_update_runner", None)
+        if runner is None:
+            runner = self._update_runner = UpdateWatchRunner(self)
+            runner.finished.connect(self._on_update_checked)
+        self._update_check_snap = self._update_snapshot()
+        if runner.start_snapshot(self._update_check_snap, manual=True, browser=browser):
+            self._update_check_running = True
+            self._sync_update_watch_cb()
+
+    def _on_update_checked(self, game_id: str, result, _manual: bool):
+        from ui import update_watch_runner as uwr
+        from core import update_watch
+        self._update_check_running = False
+        try:
+            self._sync_update_watch_cb()
+        except RuntimeError:
+            return                              # (the window went while the look was out)
+        result = result if isinstance(result, dict) else {}
+        snap = getattr(self, "_update_check_snap", None) or {}
+        name = snap.get("name") or self._name_edit.text().strip()
+        entry = None
+        if self._editing_entry is not None and game_id == self._editing_entry.id:
+            # A game of the library: what was read is kept on it, as a look from its card would keep it.
+            try:
+                entry = uwr.record_result(game_id, result)
+            except Exception:
+                logger.warning("Could not record the update check result", exc_info=True)
+        news = result.get("found")
+        if (entry is not None and update_watch.is_watched(entry) and update_watch.pending_news(entry) is not None
+                and update_watch.card_version(entry) == snap.get("version")):
+            uwr.show_news(self, entry)          # (watched: its OK marks it read, as on the card)
+        elif isinstance(news, dict):
+            uwr.show_found(self, name, snap.get("version", ""), news)
+        else:
+            from types import SimpleNamespace
+            if uwr.show_nothing_new(self, SimpleNamespace(name=name), result):
+                self._check_update_now(browser=True)
 
     @staticmethod
     def _detected_version(exe_path: str) -> str:
@@ -3580,6 +3949,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
             self._detect_engine_from_exe(exe_path)
         else:
             self._detect_btn.setEnabled(False)
+        self._apply_read_only_lock()
 
     # ── Engine ───────────────────────────────────────────────────────────────
 
@@ -3709,9 +4079,324 @@ class AddGameDialog(SearchFlowMixin, QDialog):
 
     # ── Reviews ──────────────────────────────────────────────────────────────
 
+    # ── Reviews page and recommendations page (tabs) ──────────────────────────
+
+    def _build_reviews_page(self):
+        """The reviews tab: the average in stars and "Add review" on top, then the reviews themselves - the user's
+        own first, each with its stars, its private notes and a pencil and a bin - a page at a time.
+
+        The panel that used to hold all of this (ReviewsDialog, the button's) stays for the code that still uses it,
+        but is not offered here: adding there took two steps (Add, then Save changes) nobody could guess."""
+        lay = self._reviews_page_layout
+        head = QHBoxLayout()
+        from ui.widgets.rating import StarRating
+        self._reviews_avg = StarRating(0.0, star_size=13, font_size=12)
+        head.addWidget(self._reviews_avg)
+        self._reviews_avg_caption = QLabel("")
+        self._reviews_avg_caption.setObjectName("review_when")
+        head.addWidget(self._reviews_avg_caption)
+        head.addStretch(1)
+        self._reviews_btn.setVisible(False)
+        self._review_add_btn = QPushButton(t("reviews.add_review"))
+        self._review_add_btn.setObjectName("form_primary_btn")
+        self._review_add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._review_add_btn.clicked.connect(lambda: self._edit_review(-1))
+        head.addWidget(self._review_add_btn)
+        lay.addLayout(head)
+        self._reviews_scroll = QScrollArea()
+        self._reviews_scroll.setWidgetResizable(True)
+        self._reviews_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        host = QWidget()
+        host.setObjectName("transparent_bg")
+        self._reviews_list_layout = QVBoxLayout(host)
+        self._reviews_list_layout.setContentsMargins(0, 0, scaled(6, self), 0)
+        self._reviews_list_layout.setSpacing(scaled(8, self))
+        self._reviews_scroll.setWidget(host)
+        lay.addWidget(self._reviews_scroll, 1)
+        self._reviews_pager_row = QHBoxLayout()
+        lay.addLayout(self._reviews_pager_row)
+        from ui.widgets.page_size import SCOPE_REVIEWS, PageSizeCombo
+        self._reviews_page = 1
+        self._reviews_size_combo = PageSizeCombo(SCOPE_REVIEWS, self._on_reviews_page_size)
+        if hasattr(self, "_tabs"):
+            self._tabs.currentChanged.connect(self._on_tab_changed_build_reviews)
+        self._fill_reviews_page()
+
+    # The cards are made only while the tab is in front, a few per turn of the event loop: a page of long reviews
+    # built in one go held the window (and the switch to the tab) for as long as it took, and it was built twice
+    # over while the window opened, for a tab not even looked at yet.
+    _REVIEW_CARDS_PER_TURN = 1
+
+    def _reviews_tab_in_front(self) -> bool:
+        tabs = getattr(self, "_tabs", None)
+        try:
+            return tabs is not None and tabs.currentWidget() is self._tab_reviews
+        except RuntimeError:
+            return False
+
+    def _on_tab_changed_build_reviews(self, _index: int):
+        pending = getattr(self, "_reviews_pending", None)
+        if pending and self._reviews_tab_in_front():
+            # (a turn later: the tab just brought in front has not been given its width yet, and a card laid out
+            # first at the width it had hidden is laid out twice - for long Japanese reviews, the larger cost)
+            QTimer.singleShot(0, lambda g=pending[0]: self._build_review_cards(g))
+
+    def _build_review_cards(self, gen: int):
+        """The next few cards of the page being shown (generation *gen*: a newer fill drops what is left of this)."""
+        pending = getattr(self, "_reviews_pending", None)
+        if not pending or pending[0] != gen or not self._reviews_tab_in_front():
+            return
+        from ui.dialogs.reviews_dialog import _ReviewCard
+        try:
+            lay = self._reviews_list_layout
+            rows = pending[1]
+            batch, rest = rows[:self._REVIEW_CARDS_PER_TURN], rows[self._REVIEW_CARDS_PER_TURN:]
+            self._reviews_pending = (gen, rest) if rest else None
+            for index, review in batch:
+                lay.insertWidget(max(0, lay.count() - 1), _ReviewCard(
+                    review,
+                    on_edit=lambda _=False, i=index: self._edit_review(i),
+                    on_delete=lambda _=False, i=index: self._delete_review(i)))
+        except RuntimeError:
+            return                              # (the window went meanwhile)
+        if rest:
+            QTimer.singleShot(0, lambda g=gen: self._build_review_cards(g))
+
+    def _reviews_average(self) -> tuple:
+        """(average in stars, how many ratings it is made of): aggregates (Steam, VNDB) weigh by their vote count,
+        as GameEntry.average_rating does."""
+        from core.library import review_rating, review_vote_count
+        rated = [r for r in (getattr(self, "_reviews", None) or []) if isinstance(r, dict) and review_rating(r) > 0]
+        weight = sum(max(1, review_vote_count(r)) for r in rated)
+        avg = sum(review_rating(r) * max(1, review_vote_count(r)) for r in rated) / weight if weight else 0.0
+        return avg, weight
+
+    def _sync_overview_rating(self):
+        stars = getattr(self, "_overview_stars", None)
+        if stars is None:
+            return
+        avg, weight = self._reviews_average()
+        stars.set_value(avg)
+        stars.setVisible(weight > 0)
+        self._overview_rating_lbl.setText(t("add_game.rating_n", count=weight) if weight
+                                          else t("add_game.rating_none"))
+
+    def _on_reviews_page_size(self, _size: int):
+        self._reviews_page = 1
+        self._fill_reviews_page()
+
+    def _reviews_in_order(self) -> list:
+        """(index in self._reviews, review): the user's own first, the rest as they are kept (newest first)."""
+        rows = [(i, r) for i, r in enumerate(getattr(self, "_reviews", None) or []) if isinstance(r, dict)]
+        return ([x for x in rows if (x[1].get("source") or "user") == "user"]
+                + [x for x in rows if (x[1].get("source") or "user") != "user"])
+
+    def _fill_reviews_page(self):
+        lay = getattr(self, "_reviews_list_layout", None)
+        if lay is None:
+            return
+        from core.library import reviews_display_count
+        from ui.widgets.page_size import SCOPE_REVIEWS, page_size
+        self._reviews_gen = getattr(self, "_reviews_gen", 0) + 1
+        self._reviews_pending = None
+        while lay.count():
+            item = lay.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        rows = self._reviews_in_order()
+        avg, weight = self._reviews_average()
+        self._reviews_avg.set_value(avg)
+        self._reviews_avg.setVisible(weight > 0)
+        self._reviews_avg_caption.setText(t("reviews.average_n", count=weight) if weight else "")
+        self._sync_overview_rating()
+        per_page = page_size(SCOPE_REVIEWS)
+        pages = max(1, -(-len(rows) // per_page))
+        self._reviews_page = max(1, min(getattr(self, "_reviews_page", 1), pages))
+        first = (self._reviews_page - 1) * per_page
+        if not rows:
+            empty = QLabel(t("add_game.reviews_empty"))
+            empty.setObjectName("form_field_lbl")
+            empty.setWordWrap(True)
+            lay.addWidget(empty)
+        lay.addStretch(1)
+        shown = rows[first:first + per_page]
+        if shown:
+            # (made now when the tab is in front, else when it is brought there: _on_tab_changed_build_reviews)
+            self._reviews_pending = (self._reviews_gen, shown)
+            self._build_review_cards(self._reviews_gen)
+        self._render_reviews_pager(pages)
+        if hasattr(self, "_tabs"):
+            count = reviews_display_count(getattr(self, "_reviews", None) or [])
+            self._tabs.setTabText(self._tabs.indexOf(self._tab_reviews),
+                                  _tab_text(t("add_game.tab_reviews_n", count=count) if count
+                                            else t("add_game.tab_reviews")))
+
+    def _render_reviews_pager(self, pages: int):
+        row = getattr(self, "_reviews_pager_row", None)
+        if row is None:
+            return
+        self._reviews_size_combo.setParent(self)     # (it outlives the pager rebuilt around it)
+        while row.count():
+            item = row.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+
+        def _go(page: int):
+            self._reviews_page = page
+            self._fill_reviews_page()
+            self._reviews_scroll.verticalScrollBar().setValue(0)
+
+        from ui.pages.library_page import build_pager
+        row.addWidget(build_pager(self._reviews_page, pages, _go, size_combo=self._reviews_size_combo))
+
+    def _edit_review(self, index: int):
+        """Write a review (*index* -1) or edit the one at *index*, in one step: kept when this window is saved."""
+        from ui.dialogs.reviews_dialog import ReviewEditDialog
+        current = self._reviews[index] if 0 <= index < len(self._reviews) else None
+        dlg = ReviewEditDialog(self._name_edit.text().strip(), current, self)
+        if not dlg.exec() or dlg.review() is None:
+            return
+        if current is not None:
+            self._reviews[index] = dlg.review()
+        else:
+            self._reviews.insert(0, dlg.review())       # newest first
+            self._reviews_page = 1
+        self._update_reviews_btn()
+
+    def _delete_review(self, index: int):
+        from PySide6.QtWidgets import QMessageBox
+        from ui.modal_helpers import question_window_modal
+        if not 0 <= index < len(self._reviews):
+            return
+        if question_window_modal(self, t("reviews.delete"), t("reviews.delete_confirm")) != QMessageBox.StandardButton.Yes:
+            return
+        self._reviews.pop(index)
+        self._update_reviews_btn()
+
+    def _build_recs_page(self):
+        """The recommendations tab: cards filled when it is opened (core.recommend), from the tags as they are now -
+        SHOWN_AT_ONCE at a time, drawn with the score as the weight; "Others" draws again among the ones not shown."""
+        lay = self._recs_page_layout
+        head = QHBoxLayout()
+        intro = QLabel(t("add_game.recs_intro"))
+        intro.setWordWrap(True)
+        intro.setObjectName("form_field_lbl")
+        head.addWidget(intro, 1)
+        self._recs_count_lbl = QLabel("")
+        self._recs_count_lbl.setObjectName("form_field_lbl")
+        head.addWidget(self._recs_count_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._recs_more_btn = QPushButton(t("add_game.recs_others"))
+        self._recs_more_btn.setToolTip(t("add_game.recs_others_tip"))
+        self._recs_more_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._recs_more_btn.clicked.connect(lambda: self._fill_recs_page(again=True))
+        self._recs_more_btn.setVisible(False)
+        head.addWidget(self._recs_more_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addLayout(head)
+        self._recs_scroll = QScrollArea()
+        self._recs_scroll.setWidgetResizable(True)
+        self._recs_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._recs_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        host = QWidget()
+        host.setObjectName("transparent_bg")
+        from ui.widgets.flow_layout import FlowLayout
+        self._recs_list_layout = FlowLayout(host, margin=0, spacing=scaled(10, self))
+        self._recs_scroll.setWidget(host)
+        lay.addWidget(self._recs_scroll, 1)
+        self._recs_ranked = None        # (the key it was worked out for, every candidate best first)
+        self._recs_seen: set = set()    # (rec_key of the ones shown in this window, so "Others" shows others)
+        self._recs_shown: list = []
+
+    def _show_tab_of(self, widget):
+        """Bring forward the tab holding *widget*, so a message about a field is never about a hidden one."""
+        tabs = getattr(self, "_tabs", None)
+        if tabs is None or widget is None:
+            return
+        for i in range(tabs.count()):
+            page = tabs.widget(i)
+            if page is widget or page.isAncestorOf(widget):
+                tabs.setCurrentIndex(i)
+                return
+
+    def _on_tab_changed(self, index: int):
+        if getattr(self, "_tab_recs", None) is not None and self._tabs.widget(index) is self._tab_recs:
+            self._fill_recs_page()
+
+    def _recs_seed(self):
+        from types import SimpleNamespace
+        editing = self._editing_entry
+        return SimpleNamespace(
+            id=getattr(editing, "id", None), name=self._name_edit.text().strip(),
+            tags=list(getattr(self, "_tags", None) or []),
+            playtime_seconds=getattr(editing, "playtime_seconds", 0) or 0)
+
+    def _fill_recs_page(self, again: bool = False):
+        """Show the recommendations. Coming back to the tab keeps the ones shown, unless the name or the tags
+        changed since; *again* ("Others") draws a new set among the ones not shown yet."""
+        lay = getattr(self, "_recs_list_layout", None)
+        if lay is None:
+            return
+        from core.recommend import SHOWN_AT_ONCE, norm_tag, pick, rec_key, recommend
+        seed = self._recs_seed()
+        key = (norm_tag(seed.name), tuple(sorted(norm_tag(x) for x in seed.tags)))
+        if self._recs_ranked is None or self._recs_ranked[0] != key:
+            ranked = []
+            if seed.tags:
+                try:
+                    from core.library import get_library
+                    games = get_library().all_games()
+                    gone = []
+                    try:
+                        from core.archive_games import archived_games
+                        gone = [a.entry for a in archived_games() if getattr(a, "entry", None) is not None]
+                    except Exception as e:
+                        logger.debug(f"Recommendations: not installed games left out ({e})")
+                    ranked = recommend(seed, games, gone)
+                except Exception as e:
+                    logger.warning(f"Recommendations could not be worked out: {e}")
+            self._recs_ranked = (key, ranked)
+            self._recs_seen = set()
+            self._recs_shown = []
+            again = True
+        if not again:
+            return
+        ranked = self._recs_ranked[1]
+        if ranked and len(self._recs_seen) >= len(ranked):
+            self._recs_seen = set()       # (all of them shown: start over)
+        self._recs_shown = pick(ranked, SHOWN_AT_ONCE, avoid=self._recs_seen)
+        self._recs_seen |= {rec_key(r) for r in self._recs_shown}
+        while lay.count():
+            item = lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)          # (gone from the page now, not at the next turn of the event loop)
+                w.deleteLater()
+        self._recs_more_btn.setVisible(len(ranked) > SHOWN_AT_ONCE)
+        self._recs_count_lbl.setText(t("add_game.recs_count", shown=len(self._recs_shown), total=len(ranked))
+                                     if len(ranked) > SHOWN_AT_ONCE else "")
+        if not ranked:
+            empty = QLabel(t("add_game.recs_need_tags") if not seed.tags else t("add_game.recs_none"))
+            empty.setWordWrap(True)
+            empty.setMinimumWidth(scaled(360, self))
+            lay.addWidget(empty)
+            return
+        from ui.widgets.rec_cards import RecCard
+        for r in self._recs_shown:
+            card = RecCard(r)
+            card.opened.connect(self._open_rec_overview)
+            lay.addWidget(card)
+        self._recs_scroll.verticalScrollBar().setValue(0)
+
+    def _open_rec_overview(self, rec):
+        """A recommended game's overview, over this window: closing it comes back to the cards as they were."""
+        from ui.widgets.rec_cards import GameOverviewDialog
+        dlg = GameOverviewDialog(rec, list(getattr(self, "_tags", None) or []), self)
+        dlg.exec()
+
     def _update_reviews_btn(self):
         from core.library import reviews_display_count
         count = reviews_display_count(self._reviews)
+        self._fill_reviews_page()
         self._reviews_btn.setText(
             t("reviews.button_n", count=count) if count
             else t("reviews.button"))
@@ -4178,6 +4863,8 @@ class AddGameDialog(SearchFlowMixin, QDialog):
             logger.debug(f"Auto image detection failed: {e}")
 
     def _browse_save(self):
+        if getattr(self, "_read_only", False):
+            return                              # (a game not installed here: see _read_only)
         from ui.widgets.file_pickers import pick_save_path_entry
         path = pick_save_path_entry(self, t('add_game.select_save_folder'))
         if path:
@@ -4185,6 +4872,8 @@ class AddGameDialog(SearchFlowMixin, QDialog):
 
 
     def _add_manual_path(self):
+        if getattr(self, "_read_only", False):
+            return                              # (a game not installed here: see _read_only)
         p = self._manual_path.text().strip()
         if p:
             self._add_path_with_validation(p)
@@ -4249,6 +4938,9 @@ class AddGameDialog(SearchFlowMixin, QDialog):
             row.set_checked(False)      # the same saves as another row: on the list, not backed up unless ticked
         row.remove_requested.connect(self._remove_path)
         row.checkbox.toggled.connect(lambda _=False: self._refresh_switch_notes())
+        row.checkbox.toggled.connect(lambda _=False, r=row: self._sync_group_header(r))
+        if getattr(self, "_read_only", False):
+            row.set_read_only(True)
         row.setProperty("detected", detected)
         row.setProperty("duplicate", duplicate)
 
@@ -4263,9 +4955,109 @@ class AddGameDialog(SearchFlowMixin, QDialog):
             insert_at = sep_idx if sep_idx >= 0 else self._paths_layout.count() - 1
 
         self._paths_layout.insertWidget(insert_at, row)
+        self._regroup_paths()
         self._refresh_path_sections()
         # Recompute net sizes for all rows (exclude child-paths from parent sizes)
         self._refresh_path_sizes()
+
+    # ── Save files of one folder, under one heading ──────────────────────
+    #
+    # A game that keeps its saves as loose files beside its program (Save04.rvdata2, Save05.rvdata2...) has one
+    # row per FILE: shown one after the other they read as the same install-folder path over and over. The files
+    # of one folder go under one heading (_PathGroupHeader), indented and named by file name. They stay rows of
+    # their own - every lookup by path still finds them, each can still be removed, and each is ticked on its own
+    # like any other save folder (unticking Save04 leaves Save05 backed up). Only a click on the heading's own tick
+    # selects or clears them all; the heading shows whether all, some or none are ticked.
+
+    @staticmethod
+    def _path_group_key(row):
+        """(section, folder) for a row that is a save FILE, None for a folder or a registry key - only files
+        are grouped, and only with files of the same section (yours, detected, copies)."""
+        from core.registry_saves import is_registry_path
+        path = row._path
+        if is_registry_path(path):
+            return None
+        try:
+            if not Path(path).is_file():
+                return None
+        except OSError:
+            return None
+        section = "dup" if row.property("duplicate") else ("det" if row.property("detected") else "own")
+        return section, os.path.normcase(str(Path(path).parent))
+
+    def _regroup_paths(self) -> None:
+        """Put the heading over every folder with two or more save files on the list, keep their rows together
+        right under it, and take away the headings no folder needs any more."""
+        lay = self._paths_layout
+        headers = getattr(self, "_path_group_headers", None)
+        if headers is None:
+            headers = self._path_group_headers = {}
+        rows = [w for w in (lay.itemAt(i).widget() if lay.itemAt(i) else None for i in range(lay.count()))
+                if isinstance(w, PathRow)]
+        groups: dict = {}
+        for r in rows:
+            key = self._path_group_key(r)
+            r.setProperty("file_group", None)
+            if key is not None:
+                groups.setdefault(key, []).append(r)
+        groups = {k: v for k, v in groups.items() if len(v) >= 2}
+        for key in [k for k in headers if k not in groups]:
+            hdr = headers.pop(key)
+            lay.removeWidget(hdr)
+            hdr.deleteLater()
+        indent = scaled(26, self)
+        read_only = getattr(self, "_read_only", False)
+        for key, members in groups.items():
+            hdr = headers.get(key)
+            if hdr is None:
+                hdr = _PathGroupHeader(str(Path(members[0]._path).parent))
+                hdr.toggled_all.connect(lambda on, k=key: self._set_group_checked(k, on))
+                hdr.remove_all.connect(lambda k=key: self._remove_group(k))
+                headers[key] = hdr
+            hdr.set_read_only(read_only)
+            # The heading right above the first file, the other files straight after it, in their order.
+            lay.removeWidget(hdr)
+            at = lay.indexOf(members[0])
+            lay.insertWidget(at, hdr)
+            for m in members[1:]:
+                lay.removeWidget(m)
+                at = lay.indexOf(members[members.index(m) - 1]) + 1
+                lay.insertWidget(at, m)
+            for m in members:
+                m.setProperty("file_group", key)
+                m.set_grouped(True, indent)
+            hdr.show_state([m.is_checked() for m in members])
+        for r in rows:
+            if r.property("file_group") is None and r.is_grouped():
+                r.set_grouped(False)
+
+    def _group_rows(self, key) -> list:
+        lay = self._paths_layout
+        return [w for w in (lay.itemAt(i).widget() if lay.itemAt(i) else None for i in range(lay.count()))
+                if isinstance(w, PathRow) and w.property("file_group") == key]
+
+    def _set_group_checked(self, key, on: bool) -> None:
+        for r in self._group_rows(key):
+            if r.is_checked() != on:
+                r.set_checked(on)
+        hdr = getattr(self, "_path_group_headers", {}).get(key)
+        if hdr is not None:
+            hdr.show_state([on])
+
+    def _sync_group_header(self, row) -> None:
+        key = row.property("file_group")
+        hdr = getattr(self, "_path_group_headers", {}).get(key) if key is not None else None
+        if hdr is not None:
+            try:
+                hdr.show_state([r.is_checked() for r in self._group_rows(key)])
+            except RuntimeError:
+                pass
+
+    def _remove_group(self, key) -> None:
+        if getattr(self, "_read_only", False):
+            return
+        for r in self._group_rows(key):
+            self._remove_path(r._path)
 
     def _refresh_path_sizes(self):
         """Update size labels for all PathRows, excluding files in child paths."""
@@ -4308,6 +5100,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
                 self._paths_layout.removeWidget(w)
                 w.deleteLater()
                 break
+        self._regroup_paths()
         self._refresh_path_sections()
         if not self._save_paths:
             self._paths_empty_lbl.setVisible(True)
@@ -4327,6 +5120,8 @@ class AddGameDialog(SearchFlowMixin, QDialog):
     # ── Auto-detect ───────────────────────────────────────────────────────────
 
     def _start_detect(self, general_scan: bool = False):
+        if getattr(self, "_read_only", False):
+            return                              # (a game not installed here: see _read_only)
         if self._detection_in_progress:
             return
         # One bg op per card — do not race URL→exe or web search.
@@ -5172,10 +5967,12 @@ class AddGameDialog(SearchFlowMixin, QDialog):
     # ── URL bubble helpers ───────────────────────────────────────────────────
     def _add_url_from_input(self):
         url = self._url_input.text().strip()
+        # Auto-prefix http if missing
+        if url and "://" not in url:
+            url = "https://" + url
+        from core.store_links import dlsite_english
+        url = dlsite_english(url)               # (a DLsite page is kept asking for its English page)
         if url and url not in self._store_urls:
-            # Auto-prefix http if missing
-            if url and "://" not in url:
-                url = "https://" + url
             self._store_urls.append(url)
             self._url_input.clear()
             self._rebuild_url_chips()
@@ -5186,6 +5983,11 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         self._rebuild_url_chips()
 
     def _rebuild_url_chips(self):
+        # Every way a link gets here (typed, a search's pick, the card's own) passes through: a DLsite page is kept,
+        # shown and opened as its English page, and once even if it came with and without a locale.
+        from core.store_links import english_links
+        self._store_urls = english_links(self._store_urls)
+        self._sync_update_watch_cb()          # (a page to look at may have come or gone)
         while self._url_chips_layout.count():
             item = self._url_chips_layout.takeAt(0)
             if item.widget():
@@ -5572,6 +6374,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
 
         # Now validate name
         if not name:
+            self._show_tab_of(self._name_edit)
             self._status_lbl.setText(t('add_game.field_required', field=t('add_game.name')))
             self._status_lbl.setStyleSheet(f"color:{palette('error')};")
             return
@@ -5597,6 +6400,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
 
         # For brand-new games without launcher URLs or save paths, require valid executable if entered
         if not self._editing_entry and exe and not Path(exe).exists() and not _launcher_url:
+            self._show_tab_of(self._exe_edit)
             self._status_lbl.setText(t('add_game.executable_not_found', exe=exe))
             fs = scaled(12, self)
             self._status_lbl.setStyleSheet(f"color:{palette('warning')};font-size:{fs}px;")
@@ -5651,10 +6455,12 @@ class AddGameDialog(SearchFlowMixin, QDialog):
             _switching = bool(old_exe) and old_exe.casefold() in {
                 p.casefold() for p in self._exe_versions}
             if old_exe and exe and old_exe != exe and not _switching:
-                from core.library import (rebase_targets_have_existing_saves,
-                                          rebase_targets_identical)
+                # (a new location that already holds every save of the old one - a copy made by hand - loses
+                # nothing by being tracked: nothing to ask, as with a switch of version)
+                from core.library import (rebase_targets_covered,
+                                          rebase_targets_have_existing_saves)
                 if (rebase_targets_have_existing_saves(old_exe, exe, raw_all_paths)
-                        and not rebase_targets_identical(old_exe, exe, raw_all_paths)):
+                        and not rebase_targets_covered(old_exe, exe, raw_all_paths)):
                     reply = question_window_modal(
                         self, t('add_game.exe_overwrite_conflict_title'),
                         t('add_game.exe_overwrite_conflict_msg'),
@@ -5689,7 +6495,10 @@ class AddGameDialog(SearchFlowMixin, QDialog):
                     # User entered a relative path (e.g. saves/ or save/)
                     rebased_p = str(Path(exe).parent / p)
                     entry.record_path_chain(rebased_p, Path(p).as_posix())
-                elif old_exe and exe and old_exe != exe and not _skip_rebase:
+                elif old_exe and exe and old_exe != exe and not _skip_rebase and not _switching:
+                    # (not for a switch between tracked versions: the rows were already pointed at the version
+                    # picked, on screen (_align_path_rows_to_primary), and the folder of the version left stays
+                    # listed, unticked - rebased again here it became the new version's folder a second time.)
                     # Executable path updated to new location/version
                     from core.library import rebase_path_for_new_exe
                     hit = rebase_path_for_new_exe(old_exe, exe, p)
@@ -5733,6 +6542,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
             entry.store_url  = ', '.join(self._store_urls)
             entry.engine     = self._engine_value()
             entry.reviews    = [dict(r) for r in self._reviews]
+            entry.update_watch = self._staged_update_watch(entry)
             # Persist which API source the metadata came from so replacement-tier
             # logic is correct the next time this dialog is opened.
             _fp = getattr(self, '_enrichment_source_fingerprint', {}) or {}
@@ -5937,6 +6747,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
                 engine=self._engine_value(),
                 reviews=[dict(r) for r in self._reviews],
             )
+            entry.update_watch = self._staged_update_watch(entry)
             # Initialise name_history for new entries so rename tracking works
             # from day one (record_name also sets computed_folder_name)
             entry.record_name(name)
@@ -6025,12 +6836,11 @@ class AddGameDialog(SearchFlowMixin, QDialog):
                 if n and n not in entry.name_history:
                     entry.name_history.append(n)
             entry.name = name               # (its backup folder stays: the saves are filed there)
-        entry.exe_path = exe
-        entry.exe_path_versions = {p: lbl for p, lbl in self._exe_versions.items()
-                                   if not exe or p.casefold() != exe.casefold()}
-        all_paths, excluded = self._get_all_and_excluded_paths()
-        entry.save_paths = list(all_paths)
-        entry.excluded_save_paths = [p for p in all_paths if p in excluded]
+        # The executable and its versions, the save folders (and which are skipped) and the backup settings stay
+        # the card's own: they are about the PC where the game is installed, and are locked here (_read_only).
+        # Written from the form, a version picked only to look at it moved the card's save folders onto that
+        # version's install folder - and the other version's folder was gone from the card.
+        exe = entry.exe_path or ""
         entry.description = self._desc_edit.toPlainText().strip()
         entry.category = self._category_combo.currentData() or ""
         entry.tags = list(self._tags)
@@ -6046,8 +6856,6 @@ class AddGameDialog(SearchFlowMixin, QDialog):
             entry.info_source = _fp['source']
         if appid:
             entry.appid = appid
-        entry.auto_backup_enabled = self._auto_backup_cb.isChecked()
-        entry.backup_interval_sec = self._backup_interval_spin.value() * 60
         icon = self._ensure_cached_icon(self._image_path, entry.exe_path, entry.name, entry.id,
                                         entry.computed_folder_name)
         if icon:

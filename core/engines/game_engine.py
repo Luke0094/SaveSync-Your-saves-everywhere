@@ -46,6 +46,8 @@ WOLFRPG = "wolfrpg"
 TADS = "tads"
 JAVA = "java"
 WEBGL = "webgl"
+AI5WIN = "ai5win"
+FLYINGSHINE = "flyingshine"
 # Not engines but packaging: a Chromium runtime with a game's HTML and
 # JavaScript inside it. They are the answer only when nothing more particular
 # is — see _engine_of_folder.
@@ -108,6 +110,13 @@ _ENGINE_SAVE_EXTENSIONS = {
     BAKIN:      set(),
     SRPGSTUDIO: set(),
     ALICESOFT:  set(),
+    # AI5WIN names its saves FLAG00, FLAG10... with no extension at all, which nothing skips: what makes them
+    # saves is their name (_ENGINE_SAVE_NAMES below), not an exception here.
+    AI5WIN:     set(),
+    # FlyingShine's engine (cc-eng.exe) keeps the game in .pd archives and writes everything of the player's beside
+    # the program as .dat - the slots, the slots' screen, the text already read, the extras, the player's settings -
+    # so for it .dat is a save, as for Artemis.
+    FLYINGSHINE: {".dat"},
     # A wrapper says nothing about what the game inside it saves into, and
     # .dat next to a Chromium runtime is as often the runtime's own as it is
     # a save. Unknown is the conservative side and this is the same case.
@@ -126,6 +135,16 @@ _ENGINE_SAVE_EXTENSIONS = {
 # engine is what tells them apart.
 _ENGINE_SAVE_DIRS = {
     BAKIN: (("data", "savedata"),),
+}
+
+# Saves an engine writes beside its program under names of its own: no extension tells them from the files around
+# them (an extensionless FLAG10, a .dat beside data archives), the whole name does - and only in a game of that
+# engine, where nothing else is called that. The third table of the three, same question again: which files are
+# this engine's saves.
+_ENGINE_SAVE_NAMES = {
+    AI5WIN: re.compile(r"flag\d\d", re.IGNORECASE),
+    # (system.dat is the player's settings - text speed, volumes - written by the game like the rest)
+    FLYINGSHINE: re.compile(r"(?:play3r\d{3}|sav3|globa[12]|omak[34]|system)\.dat", re.IGNORECASE),
 }
 
 
@@ -149,6 +168,8 @@ _LABELS = {
     ELECTRON: "Electron",
     PROTOBUF: "Protocol Buffers",
     KNOWN_HEADER: "Known save header",  # i18n-ignore (engine / format name, an identifier)
+    AI5WIN: "AI5WIN",
+    FLYINGSHINE: "FlyingShine",
 }
 
 _cache: dict = {}
@@ -205,9 +226,22 @@ def _engine_of_folder(folder: Path, thorough: bool = False) -> str:
                 return RPGMAKER
         except OSError:
             pass
-    # RPG Maker XP/VX/VX Ace: the RGSS runtime, and Data/*.rvdata*.
+    # RPG Maker XP/VX/VX Ace: the RGSS runtime, and Data/*.rvdata*. A published game often has neither at the
+    # top: its data packed into Game.rgss3a / .rgss2a / .rgssad, and the runtime in System/ (Game.ini:
+    # "Library=System\RGSS301.dll") or in the RTP installed on the machine.
     if any(n.startswith("rgss") for n in names):
         return RPGMAKER
+    if {".rgss3a", ".rgss2a", ".rgssad"} & suffixes:
+        return RPGMAKER
+    # RPG Maker MV/MZ packed into its executable (Enigma Virtual Box and the like): no www/js left on disk, only
+    # the saves the game writes beside it - .rpgsave (MV) and .rmmzsave (MZ) are its own and nobody else's.
+    if any(n.endswith(".exe") for n in names):
+        for saves in (folder / "www" / "save", folder / "save"):
+            try:
+                if saves.is_dir() and any(f.suffix.lower() in (".rpgsave", ".rmmzsave") for f in saves.iterdir()):
+                    return RPGMAKER
+            except OSError:
+                pass
     data = folder / "Data"
     try:
         if data.is_dir() and any(
@@ -257,6 +291,14 @@ def _engine_of_folder(folder: Path, thorough: bool = False) -> str:
         return ALICESOFT
     if any(n.startswith("system4") and n.endswith(".ini") for n in names):
         return ALICESOFT
+    # AI5WIN (elf): its program or its ini, beside the .ARC archives the game is packed into (MES.ARC, BG.ARC...).
+    # The program alone is not enough - a renamed copy of it says nothing - nor are .arc files, which others use.
+    if {"ai5win.exe", "ai5eng.exe", "ai5win.ini", "ai5eng.ini"} & names and ".arc" in suffixes:
+        return AI5WIN
+    # FlyingShine (cc-eng.exe): the game in .pd archives, its pictures, sound effects and music by these names. The
+    # program's own name is left out: a translation renames it.
+    if {"gx.pd", "se.pd", "bgm.pd"} <= names:
+        return FLYINGSHINE
     # Artemis packs its content into .pfs archives, root.pfs first.
     #
     # Every marker in this function has been checked against a real
@@ -270,6 +312,9 @@ def _engine_of_folder(folder: Path, thorough: bool = False) -> str:
     # classic unpacked layout (Game.ini + Data/BasicData or SystemFile)
     # next to Game.exe.
     if any(n.endswith(".wolfx") for n in names) or ".wolf" in suffixes:
+        return WOLFRPG
+    # (and the packed layout: Data/BasicData.wolf, Data/MapData.wolf … beside Game.exe)
+    if "game.ini" in names and (folder / "Data" / "BasicData.wolf").is_file():
         return WOLFRPG
     if "game.ini" in names and (
             (folder / "Data" / "BasicData").is_dir()
@@ -450,6 +495,12 @@ def detection_skip_extensions(engine: str = "") -> set:
     from core.constants import DETECTION_SKIP_EXTENSIONS
 
     return set(DETECTION_SKIP_EXTENSIONS) - _ENGINE_SAVE_EXTENSIONS.get(engine, set())
+
+
+def engine_save_name(engine: str, name: str) -> bool:
+    """Whether a file called *name* is one of *engine*'s saves by its name alone - see _ENGINE_SAVE_NAMES."""
+    rx = _ENGINE_SAVE_NAMES.get(engine or "")
+    return bool(rx and rx.fullmatch(name or ""))
 
 
 def engine_save_extensions(engine: str = "") -> set:

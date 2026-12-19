@@ -6,10 +6,10 @@ comment. Add the next documented recipe here, not as a new module.
 """
 from .steamid_aes import SteamIdRecipe
 
-# Borderlands 4's own base key and key-derivation steps, read verbatim from
-# glacierpiece/borderlands-4-save-utility's blcrypt.py (derive_key/BASE_KEY),
-# and cross-checked against a second, independent implementation —
-# monokrome/bl4 (Rust) — whose README describes the identical algorithm
+# The recipe's base key and key-derivation steps, read verbatim from the
+# community decryptor its ``source`` names (blcrypt.py: derive_key/BASE_KEY),
+# and cross-checked against a second, independent implementation (in Rust,
+# also in ``source``) whose README describes the identical algorithm
 # ("Steam ID XOR'd with hardcoded base key") while crediting the same
 # original reverse-engineering. Saves live under each player's own
 # ``Saved/SaveGames/<SteamID64>/`` folder, which is also where

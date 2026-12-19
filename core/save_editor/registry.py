@@ -32,17 +32,23 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
+from .ai5_flags_format import Ai5FlagsFormat, is_flags as _is_ai5_flags
 from .alicesoft_format import AliceSoftFormat
+from .bakin_format import BakinFormat
 from .alicesoft_vsf_format import AliceSoftVsfFormat
 from .artemis_format import ArtemisFormat
+from .cc_vars_format import CcVarsFormat, is_table as _is_cc_table
 from .es3_format import Es3Format
 from .gvas_format import GvasFormat, UnrealEncryptedFormat
+from .hdsav_format import HdsavFormat
 from .json_format import JsonFormat
 from .keyvalue_format import KeyValueFormat
 from .kirikiri_format import KirikiriFormat
 from .lcf_format import LcfFormat
+from .livemaker_format import LiveMakerFormat
 from .lzstring_json_format import _LzStringJson
 from .naninovel_format import NaninovelFormat
+from .nrbf_format import NrbfFormat
 from .playerprefs_format import PlayerPrefsFormat
 from .protobuf_format import ProtobufFormat
 from .qsp_format import QspFormat
@@ -51,6 +57,7 @@ from .renpy_format import RenpyFormat
 from .rpgmaker_mv_format import RpgMakerMvFormat
 from .rpgmaker_mz_format import RpgMakerMzFormat
 from .rubymarshal_format import RubyMarshalFormat
+from .salted_aes_json_format import SaltedAesJsonFormat
 from .sol_format import SolFormat
 from .sqlite_format import SqliteFormat
 from .steamid_aes_format import SteamIdAesFormat
@@ -126,6 +133,28 @@ def _is_wolf_lz4(data: bytes) -> bool:
         return False
 
 
+def _is_salted_aes(data: bytes) -> bool:
+    if not data.startswith(b"Encrypted"):
+        return False
+    from core.save_editor.crypt.salted_aes import recipe_of
+    return recipe_of(data) is not None
+
+
+def _is_bakin_slot(data: bytes) -> bool:
+    from core.engines.bakin_sgs import is_slot
+    return is_slot(data)
+
+
+def _is_livemaker(data: bytes) -> bool:
+    from core.engines.livemaker import is_save
+    return is_save(data)
+
+
+def _is_nrbf(data: bytes) -> bool:
+    from core.engines.nrbf import is_nrbf
+    return is_nrbf(data)
+
+
 def find_header_layout(data: bytes, ext: str):
     """The known fixed-header layout *data* matches, or None — see
     core/engines/known_headers."""
@@ -169,6 +198,11 @@ class FormatSpec:
     # where a reader that searches on every load would multiply minutes by
     # the number of layouts).
     expensive: bool = False
+    # True when the bytes alone cannot tell this format from another one: a fixed-size memory dump with no header,
+    # which the round trip proves nothing about (it keeps the bytes as they are). Reached only through its sniff,
+    # which also asks the file's name; never offered by the blind last-resort sweep, where it would take any
+    # file of the right size and write into it.
+    by_name_only: bool = False
 
 
 # The order of this sequence IS the order content tests run in. Read it as a
@@ -177,6 +211,20 @@ class FormatSpec:
 SPECS = (
     # ── Named by extension, and by a magic no one else writes ───────────────
     FormatSpec(NaninovelFormat, extensions=(".nson",)),
+    # "Encrypted" + Base64(HMAC | IV | AES): claimed only when a known key verifies the MAC, which no other file
+    # passes - so before the Ren'Py reader that the ".save" extension would otherwise send it to.
+    FormatSpec(SaltedAesJsonFormat, engines=("unity",), shared_across_engines=True,
+               sniff=lambda path, data, ext: _is_salted_aes(data)),
+    # A big-endian binary save whose version (5) leads it; the extension names it, the full parse confirms it.
+    FormatSpec(HdsavFormat, extensions=(".hdsav",), engines=("unity",)),
+    # Bakin's "YUKRDATA" with three chunks or more (two: the engine's system file, named as such further on).
+    FormatSpec(BakinFormat, extensions=(".sgs",), engines=("bakin",),
+               sniff=lambda path, data, ext: data[:8] == b"YUKRDATA" and _is_bakin_slot(data)),
+    # Fixed-size dumps with no header: only by their own file names, then their shape.
+    FormatSpec(CcVarsFormat, sniff=lambda path, data, ext: _is_cc_table(path, data), by_name_only=True),
+    FormatSpec(Ai5FlagsFormat, sniff=lambda path, data, ext: _is_ai5_flags(path, data), by_name_only=True),
+    # A LiveMaker archive holding a slot or the status entry (the game's own data archives share the header).
+    FormatSpec(LiveMakerFormat, sniff=lambda path, data, ext: _is_livemaker(data)),
     # expensive: finding the password can mean unpacking the game's archives.
     FormatSpec(Es3Format, extensions=(".es3",), engines=("unity",), expensive=True),
     FormatSpec(RpgMakerMzFormat, extensions=(".rmmzsave",), engines=("rpgmaker",),
@@ -294,6 +342,10 @@ SPECS = (
                    ext == ".rec"
                    or (len(data) >= 64 and data[:1] in b"0123456789"
                        and b"\x00" in data[-32:]))),
+    # .NET's BinaryFormatter, whatever the file is called (.sav, .dat, .fun, none): its stream header - record 0,
+    # the root and header ids, version 1.0 - is in the first 17 bytes of every file it writes.
+    FormatSpec(NrbfFormat, engines=("unity",), shared_across_engines=True,
+               sniff=lambda path, data, ext: _is_nrbf(data)),
     FormatSpec(SqliteFormat, extensions=(".db", ".sqlite", ".sqlite3"),
                engines=("java",), shared_across_engines=True,
                sniff=lambda path, data, ext: data.startswith(b"SQLite format 3\x00")),
@@ -322,7 +374,9 @@ SPECS = (
 # sequence is the whole content.
 ENGINE_PREFERENCES = {
     "renpy":     (RenpyFormat,),
-    "unity":     (Es3Format, JsonFormat),
+    # BinaryFormatter first: its 17-byte header settles it at once, where Easy Save's encrypted form says nothing
+    # about itself and is only ruled out by hunting the game's archives for a password.
+    "unity":     (NrbfFormat, SaltedAesJsonFormat, HdsavFormat, Es3Format, JsonFormat),
     "godot":     (JsonFormat, XmlFormat),
     "unreal":    (GvasFormat,),
     "rpgmaker":  (RpgMakerMzFormat, RpgMakerMvFormat, RubyMarshalFormat),
@@ -331,6 +385,7 @@ ENGINE_PREFERENCES = {
     "alicesoft": (AliceSoftFormat, AliceSoftVsfFormat),
     "tyrano":    (TyranoFormat,),
     "tads":      (TadsRecFormat,),
+    "bakin":     (BakinFormat,),
     "webgl":     (JsonFormat, SugarCubeFormat),
     "java":      (SqliteFormat, JsonFormat),
     # Not a game engine detect_engine() ever produces — a save shape, not an
@@ -460,5 +515,8 @@ def all_readers(include_expensive: bool = False) -> tuple:
     puts them back in for the one caller who is supposed to ask for that
     explicitly: a person who has already seen "unsupported" and chose to pay
     the cost rather than pick the engine by hand.
+
+    The readers only a file's name can identify (FormatSpec.by_name_only) are
+    never in it, asked or not.
     """
-    return tuple(s.cls for s in SPECS if include_expensive or not s.expensive)
+    return tuple(s.cls for s in SPECS if (include_expensive or not s.expensive) and not s.by_name_only)

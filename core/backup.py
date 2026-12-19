@@ -325,6 +325,14 @@ def _declared_chain(game_id: str, save_path: str = "") -> str:
 
 
 def _chain_parts(chain: str) -> list:
+    """The folder names of *chain*, or [] for one that is not a chain at all - one that climbs out, names a drive,
+    a share or a hidden stream (core.zip_guard.chain_refusal): it comes with backups from elsewhere, and is never
+    followed."""
+    from core.zip_guard import chain_refusal
+    why = chain_refusal(chain)
+    if why:
+        logger.warning(f"Ignored the chain {chain!r}: {why}")  # i18n-ignore (log text)
+        return []
     return [s for s in (chain or "").replace("\\", "/").split("/") if s and s != "."]
 
 
@@ -449,13 +457,15 @@ def chain_destination(chain: str, game_id: str = "") -> Optional[Path]:
     parts = _chain_parts(chain)
     if not parts:
         return None
+    from core.zip_guard import inside
     try:
         from core.manual_paths import profile_destination
         profile = profile_destination(chain)
     except Exception:
         profile = None
     if profile is not None:
-        return profile
+        # (below the user's own folder, as a profile chain always is - or nowhere)
+        return profile if inside(profile, Path.home()) else None
     exe = ""
     try:
         from core.library import get_library
@@ -466,9 +476,11 @@ def chain_destination(chain: str, game_id: str = "") -> Optional[Path]:
     if not exe:
         return None
     try:
-        return Path(exe).parent.joinpath(*parts)
+        dest = Path(exe).parent.joinpath(*parts)
     except (OSError, ValueError):
         return None
+    # (below the game's own folder, as a relative chain always is - or nowhere)
+    return dest if inside(dest, Path(exe).parent) else None
 
 
 def _declared_chain_dirs(game_id: str) -> frozenset:
@@ -1549,6 +1561,25 @@ class BackupManager(QObject):
                     pass
         return mx
 
+    def _restored_since(self, game_id: str, newest) -> bool:
+        """A restore put the saves back after *newest* (the game's newest backup) was made: the saves on disk may be
+        an older backup's, and a restore keeps each file's own time of writing (core.zip_guard.keep_mtime) - older
+        than *newest*'s, with as many files. The mtime preflight would take that for "nothing changed since
+        *newest*"; only the content can tell which backup they are."""
+        try:
+            marked = self.get_last_restored_backup_id(game_id)
+            if marked and newest is not None and marked != newest.backup_id:
+                return True
+            stamp = self.last_restore_time(game_id)
+            if stamp and newest is not None:
+                from datetime import datetime
+                # (naive ISO is this PC's local time, as time.time() is read against)
+                made = datetime.fromisoformat(str(newest.created_at).replace("Z", "+00:00"))
+                return stamp >= made.timestamp()
+        except Exception as e:
+            logger.debug(f"Restore check for the mtime preflight: {e}")
+        return False
+
     def _saves_unchanged_by_mtime(
         self,
         valid_paths: list,
@@ -1594,6 +1625,8 @@ class BackupManager(QObject):
             return False
         recent = self.get_backups_for_game(game_id)
         if not recent:
+            return False
+        if self._restored_since(game_id, recent[0]):
             return False
         prev_meta = recent[0].cloud_metadata or {}
         prev_manifest = prev_meta.get("file_manifest") or {}
@@ -2093,7 +2126,7 @@ class BackupManager(QObject):
         if recent and not selective:
             prev_meta = recent[0].cloud_metadata or {}
             prev_manifest = prev_meta.get("file_manifest") or {}
-            if prev_manifest and not skip_mtime_preflight:
+            if prev_manifest and not skip_mtime_preflight and not self._restored_since(game_id, recent[0]):
                 max_prev = prev_meta.get("saves_max_mtime")
                 try:
                     max_prev = float(max_prev) if max_prev is not None else 0.0
@@ -2279,10 +2312,12 @@ class BackupManager(QObject):
             game_backup_dir.mkdir(parents=True, exist_ok=True)
             zip_path_tmp = zip_path.with_suffix(".tmp")
             failed_arc_names: set[str] = set()
+            from core.zip_guard import write_file as _zip_write_file
             with zipfile.ZipFile(zip_path_tmp, "w", zipfile.ZIP_DEFLATED) as zf:
                 for f, rel_root, arc_name in resolved_files:
                     try:
-                        zf.write(f, arc_name)
+                        # (with the save's exact time of writing: a restore puts it back, see zip_guard.keep_mtime)
+                        _zip_write_file(zf, f, arc_name)
                     except (OSError, ValueError) as e:
                         logger.warning(f"Skipping file {f}: {e}")
                         failed_arc_names.add(arc_name)
@@ -2685,9 +2720,15 @@ class BackupManager(QObject):
             new_exe = lib_entry.exe_path if lib_entry else ""
             if not chain or not new_exe:
                 return None
+            _parts = _chain_parts(chain)
+            if not _parts:
+                return None
             try:
-                candidate = Path(new_exe).parent.joinpath(*chain.split("/"))
+                candidate = Path(new_exe).parent.joinpath(*_parts)
             except (OSError, ValueError):
+                return None
+            from core.zip_guard import inside
+            if not inside(candidate, Path(new_exe).parent):
                 return None
             candidate_str = str(candidate)
             if candidate_str == p:
@@ -3297,7 +3338,8 @@ class BackupManager(QObject):
                             _leave_out(arc_name, "it would land in Windows' folder or the Start Menu")  # i18n-ignore (log text)
                             continue
                         dest.parent.mkdir(parents=True, exist_ok=True)
-                        self._write_restore_file(dest, read_member(zf, arc_name), arc_name, result)
+                        self._write_restore_file(dest, read_member(zf, arc_name), arc_name, result,
+                                                 zf.getinfo(arc_name))
                     result.used_fallback_dir = str(target_path)
                     logger.info(f"Orphan backup restored directly to target_dir: {target_path}")
                 elif not fs_save_paths:
@@ -3318,7 +3360,8 @@ class BackupManager(QObject):
                             if not _is_relative_to(dest.resolve(), fallback.resolve()):
                                 continue
                             dest.parent.mkdir(parents=True, exist_ok=True)
-                            self._write_restore_file(dest, read_member(zf, arc_name), arc_name, result)
+                            self._write_restore_file(dest, read_member(zf, arc_name), arc_name, result,
+                                                     zf.getinfo(arc_name))
                         logger.warning(f"No save_paths — restored to {fallback}")
                 else:
                     # ── Build work list ───────────────────────────────────
@@ -3486,7 +3529,7 @@ class BackupManager(QObject):
 
                     # ── Write each file independently ─────────────────────
                     for dest, backup_data, arc_name in work:
-                        self._write_restore_file(dest, backup_data, arc_name, result)
+                        self._write_restore_file(dest, backup_data, arc_name, result, zf.getinfo(arc_name))
 
             if result.failed:
                 result.success = False
@@ -3549,13 +3592,18 @@ class BackupManager(QObject):
             _say('backup.restore_left_out', count=len(names), files=shown))
 
     def _write_restore_file(self, dest: Path, data: bytes, arc_name: str,
-                            result: RestoreResult):
-        """Atomic write of one file.  Records outcome in *result*; never raises."""
+                            result: RestoreResult, info=None):
+        """Atomic write of one file.  Records outcome in *result*; never raises. *info*: the archive's entry for it,
+        whose time of writing the file gets back (core.zip_guard.keep_mtime) - a save restored is the save as it
+        was made, not one made now."""
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
             tmp_dest = dest.with_suffix(dest.suffix + ".restore_tmp")
             try:
                 tmp_dest.write_bytes(data)
+                if info is not None:
+                    from core.zip_guard import keep_mtime
+                    keep_mtime(tmp_dest, info)
                 tmp_dest.replace(dest)
                 result.restored.append(arc_name)
             except PermissionError as e:
@@ -4248,6 +4296,12 @@ class BackupManager(QObject):
                         if b.cloud_metadata and b.cloud_metadata.get("orphan"):
                             b.cloud_metadata = dict(b.cloud_metadata)
                             b.cloud_metadata.pop("orphan", None)
+                        if old_folder and old_folder != target_folder:
+                            # Where it came from (an archive's folder, say): on the provider it still sits there, and
+                            # finding it there is no sign that this game's own folder was renamed by another PC (see
+                            # SyncOrchestrator.find_renamed_remote_folder).
+                            b.cloud_metadata = dict(b.cloud_metadata or {})
+                            b.cloud_metadata.setdefault("adopted_from", old_folder)
                         if only_identity_pending and b.cloud_metadata:
                             b.cloud_metadata = dict(b.cloud_metadata)
                             b.cloud_metadata.pop("pre_confirmation", None)
@@ -6342,6 +6396,14 @@ class BackupManager(QObject):
         """
         from core.registry_saves import is_registry_path, registry_key_exists
         try:
+            # What create_backup leaves out, left out here too - the same exact-string test on the game's excluded save paths
+            # and the same unticked files: a folder the player excluded is never in a backup, so counting it here made the
+            # state match no backup at all, and every launch of such a game said "doesn't match any backup" (a loop: backing
+            # it up again still left the folder out).
+            _entry = _library_entry(game_id)
+            _excluded = set(getattr(_entry, "excluded_save_paths", None) or []) if _entry is not None else set()
+            if _excluded:
+                save_paths = [p for p in save_paths if p not in _excluded]
             fs_paths = [Path(p) for p in save_paths
                         if not is_registry_path(p) and Path(p).exists()]
             valid_reg = [p for p in save_paths
@@ -6352,7 +6414,8 @@ class BackupManager(QObject):
                        if not self.is_manual_version(b)]
             prev = ((backups[0].cloud_metadata or {}).get("file_manifest", {})
                     if backups else {})
-            files = self._collect_save_files(fs_paths, _declared_chain_dirs(game_id))
+            files = self._collect_save_files(fs_paths, _declared_chain_dirs(game_id), None,
+                                             self._excluded_files_for(game_id))
             manifest, _rf, _re, changed, state = self._build_manifest(
                 files, valid_reg, prev)
             # Diagnostic only, and cheap: changed is already computed by
