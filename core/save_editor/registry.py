@@ -150,6 +150,15 @@ def _is_livemaker(data: bytes) -> bool:
     return is_save(data)
 
 
+def _text_opens_with(data: bytes) -> bytes:
+    """The first byte of a text file that says something: past the UTF-8 mark some programs put first, and
+    past blank space."""
+    head = data[:200]
+    if head.startswith(b"\xef\xbb\xbf"):
+        head = head[3:]
+    return head.lstrip()[:1]
+
+
 def _is_nrbf(data: bytes) -> bool:
     from core.engines.nrbf import is_nrbf
     return is_nrbf(data)
@@ -354,11 +363,11 @@ SPECS = (
     FormatSpec(JsonFormat, extensions=(".json",),
                engines=("unity", "godot", "webgl", "java"),
                shared_across_engines=True,
-               sniff=lambda path, data, ext: data[:1].lstrip()[:1] in (b"{", b"[")),
+               sniff=lambda path, data, ext: _text_opens_with(data) in (b"{", b"[")),
     FormatSpec(XmlFormat, extensions=(".xml",), engines=("godot",),
                # XML whatever the file is called: a game saving through .NET's
                # serializer often names the result .sav or .dat.
-               sniff=lambda path, data, ext: data[:200].lstrip()[:1] == b"<"),
+               sniff=lambda path, data, ext: _text_opens_with(data) == b"<"),
     FormatSpec(SugarCubeFormat, engines=("webgl",), shared_across_engines=True),
     FormatSpec(_LzStringJson, shared_across_engines=True),
     FormatSpec(KeyValueFormat, extensions=(".ini", ".cfg", ".conf", ".properties"),

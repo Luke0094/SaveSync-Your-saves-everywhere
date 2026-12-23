@@ -524,6 +524,20 @@ class CloudFlowsMixin:
             _muted = entry.id in get_config().get("suppressed_cloud_no_local", [])
             show = get_config().get("show_overlay_on_cloud", True)
             _notifs_muted = get_config().get("suppressed_ingame_notifs", {}).get(entry.id, [])
+            # Everything this game's backups hold is something the player has since taken off the game (a save
+            # path trashed or unticked, files unticked): nothing there to offer back. Without this, removing a
+            # game's save files from its list left "no saves on disk, backups in the history and in the cloud"
+            # - and the next launch offered to download the very files just excluded, save paths and all.
+            _only_excluded = False
+            if has_local:
+                try:
+                    from core.backup import get_backup_manager as _gbm2
+                    _only_excluded = _gbm2().history_only_excluded(entry.id, entry)
+                except Exception:
+                    _only_excluded = False
+                if _only_excluded:
+                    logger.info(f"Cloud launch check for {entry.name!r}: its backups hold only what was "
+                                f"excluded from the game since - no download offered")
 
             # 0) Regression (an OLDER state came back) is checked first and
             # unconditionally — but this is a rare safety net closing a
@@ -553,11 +567,12 @@ class CloudFlowsMixin:
 
             if notification_kind is not None:
                 pass
-            elif not has_live_saves and (has_cloud or has_local or has_orphan) and show and not _muted:
+            elif (not has_live_saves and (((has_cloud or has_local) and not _only_excluded) or has_orphan)
+                    and show and not _muted):
                 notification_kind = "no_local"
             elif has_orphan and show and not _muted:
                 notification_kind = "no_local"
-            elif has_cloud:
+            elif has_cloud and not _only_excluded:
                 if (last_machine and last_machine != machine_id
                         and machine_id not in confirmed_machines):
                     if show:

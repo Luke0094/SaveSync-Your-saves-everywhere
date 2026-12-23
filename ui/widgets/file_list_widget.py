@@ -229,15 +229,18 @@ class FileListWidget(QWidget):
         self._sync_select_all_visibility()
 
     def _sync_select_all_visibility(self):
+        # Only where the ticks can be changed: under a path that is not backed up, or in the window of a game
+        # that is not installed here (set_selectable(False)), the boxes are locked - and this button, left
+        # live, flipped every one of them on screen all the same (nothing was saved: a tick that lied).
         self._select_all_btn.setVisible(
-            self._expanded and bool(self._file_checkboxes))
+            self._expanded and bool(self._file_checkboxes) and getattr(self, "_selectable", True))
 
     def _select_all_toggle(self):
         """Plain, unconditional select-all/clear-all across every file
         currently listed for this one path. Reuses each checkbox's own
         toggled handler (already wired to persist exclusions and re-style
         the row) rather than duplicating that logic here."""
-        if not self._file_checkboxes:
+        if not self._file_checkboxes or not getattr(self, "_selectable", True):
             return
         any_unchecked = any(not cb.isChecked() for cb, _ in self._file_checkboxes)
         for cb, _ in self._file_checkboxes:
@@ -487,6 +490,7 @@ class FileListWidget(QWidget):
                 continue
         try:
             self._toggle_btn.setEnabled(True)      # looking is always allowed
+            self._sync_select_all_visibility()
         except (AttributeError, RuntimeError):
             pass
 

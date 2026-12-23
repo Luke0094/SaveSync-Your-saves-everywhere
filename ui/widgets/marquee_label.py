@@ -8,7 +8,7 @@ the text overflows.
 """
 import time
 
-from PySide6.QtCore import QEvent, QRect, QSize, Qt, QTimer
+from PySide6.QtCore import QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QPainter, QPalette
 from PySide6.QtWidgets import QSizePolicy, QStyle, QStyleOption, QWidget
 
@@ -83,7 +83,8 @@ class MarqueeLabel(QWidget):
         self.setFixedSize(width, self.fontMetrics().height() + 2)
         # A label that has no parent yet (a card builds its chips before it lays them out) is not shown: shown, it is a window of its
         # own - a flash on the desktop, and over a game in exclusive fullscreen a real window, dozens of them while a page is built,
-        # right before the game was taken to the desktop (the log of a real game). It is shown when it gets its parent.
+        # right before the game was taken to the desktop (the log of a real game). It is shown once it has its parent: by whoever
+        # lays it out (show_if_wanted).
         if self.parentWidget() is not None:
             self._wanted = False
             self.setVisible(True)
@@ -91,11 +92,18 @@ class MarqueeLabel(QWidget):
             self._wanted = True
         return width
 
-    def event(self, e):
-        if e.type() == QEvent.Type.ParentChange and self._wanted and self.parentWidget() is not None:
+    def show_if_wanted(self) -> None:
+        """Called by whoever built the label, once it sits in its layout: show a chip fit() was given while it had
+        no parent yet.
+
+        This used to be done by the label itself, from an ``event`` override watching for ParentChange - which put
+        Python code on the path of EVERY event of every card's labels (paint, move, hide...), those Qt sends while a
+        page of cards is being taken down included. The crash log of a library switched between Installed and Not
+        installed ends in that override ("access violation", marquee_label.py in event, called straight from the
+        event loop). A label needs no say in its own events for this: its owner knows when it has laid it out."""
+        if self._wanted and self.parentWidget() is not None:
             self._wanted = False
             self.setVisible(True)
-        return super().event(e)
 
     def overflows(self) -> bool:
         return self.text_width() > self._avail()

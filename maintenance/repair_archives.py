@@ -213,7 +213,7 @@ def check_doubled_zip(arc: Archive):
     """Entries whose zip holds a root that came from the DESTINATION.
 
     More than one root is normal and usually correct: an archive can be
-    read from several folders (``Alvein 14c`` and ``Alvein 44b``), and a
+    read from several folders (two versions of one game, say), and a
     game can keep its saves in two places at once. What is NOT normal is a
     root named after a folder this archive RESTORES to and never reads
     from — that root can only have got there by the pre-sync backup zipping

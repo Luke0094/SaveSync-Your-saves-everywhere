@@ -17,6 +17,8 @@ class XmlFormat(_Format):
             self._doc = loads(data)
         except XmlSaveError as e:
             raise SaveEditorError(str(e)) from e
+        # Left alone, the save is written back as the bytes it was - when that holds, which is told here.
+        self.verify_exact = (self._doc.dump() == data)
 
     def dump(self) -> bytes:
         return self._doc.dump()

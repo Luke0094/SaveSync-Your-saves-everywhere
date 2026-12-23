@@ -223,6 +223,8 @@ class SaveDocument:
     # changed_on_disk. Empty everywhere else: for a file, _original already is
     # exactly what sits on disk.
     _disk: bytes = b""
+    # The file's values for the rows show_more is not listing now, for when they are listed again.
+    _unlisted: dict = _field(default_factory=dict)
 
     def set_value(self, path: tuple, value) -> None:
         if self.read_only:
@@ -344,6 +346,98 @@ class SaveDocument:
             raise SaveEditorError(f"the new entry was refused: {e}", "cheats.err_add_refused") from e
         self.fields = self._fmt.fields()
 
+    def bag_room(self) -> dict:
+        """{table: {number: name}} of the things a Wolf RPG game lists past the end of this save's bag tables
+        (the game adds a thing's row the first time it hands it out); {} for any other save."""
+        room = getattr(self._fmt, "bag_room", None)
+        if room is None or self.read_only:
+            return {}
+        try:
+            return room() or {}
+        except Exception:
+            return {}
+
+    def grow_rows(self, table: str, number: int, value: int) -> None:
+        """Give this save's bag *table* the rows it lacks up to the thing *number*, and that thing the count
+        *value* (bag_room). Proved before it is kept: every value the save had is still there unchanged, the
+        new ones are all zero but the one asked for, and the bytes it would write read back to exactly that."""
+        if self.read_only:
+            raise SaveEditorError("this save can be read but not rewritten safely", "cheats.err_read_only")
+        # (by where each value is, not by its name: a value that was alone under its name gets its
+        # coordinates added when a new row is called the same - what a fresh reading of the save calls it)
+        before = {f.path: (f.kind, f.value) for f in self._fmt.fields()}
+        try:
+            self._fmt.grow_rows(table, int(number), int(value))
+        except Exception as e:
+            raise SaveEditorError(f"the new entry was refused: {e}", "cheats.err_add_refused") from e
+        try:
+            listed = self._fmt.fields()
+            after = {f.path: (f.kind, f.value) for f in listed}
+            new = [value_ for path, (_kind, value_) in after.items() if path not in before]
+            if any(after.get(path) != was for path, was in before.items()) \
+                    or len(after) != len(before) + len(new) or len(after) != len(listed) or not new:
+                raise SaveEditorError("adding it would change other values of the save")
+            if sorted(new) != sorted([0] * (len(new) - 1) + [int(value)]):
+                raise SaveEditorError("the new rows did not come out as asked")
+            self._check_rebuild([(f.label, f.kind, f.value) for f in listed])
+        except Exception as e:
+            self._fmt.shrink_rows()
+            raise SaveEditorError(f"the new entry was refused: {e}", "cheats.err_add_refused") from e
+        self.fields = self._fmt.fields()
+
+    def shrink_rows(self) -> None:
+        """Take back the last grow_rows."""
+        self._fmt.shrink_rows()
+        self.fields = self._fmt.fields()
+
+    def more_values(self):
+        """What this save can also list when asked - for a Wolf RPG save {"events": the common events that keep
+        something in their own variables} -, None for a save with nothing of the kind."""
+        fn = getattr(self._fmt, "more_values", None)
+        if fn is None:
+            return None
+        try:
+            return fn()
+        except Exception:
+            return None
+
+    def prepare_more(self) -> None:
+        """Read from the game's files what show_more will want, and touch nothing of this document: the slow
+        part of the first listing, which can so be waited for away from the thread that paints."""
+        fn = getattr(self._fmt, "prepare_more", None)
+        if fn is None:
+            return
+        try:
+            fn()
+        except Exception as e:
+            logger.debug(f"Save editor: could not read ahead for the extra values: {type(e).__name__}: {e}")
+
+    def show_more(self, on: bool, keep=(), labels=()) -> None:
+        """List what more_values counts, or stop listing it; the fields are read again. *keep* are the paths
+        to go on listing either way (an edit waiting on them); *labels* rows to list whatever they hold.
+        Nothing in the file changes: the same values are there, shown or not."""
+        fn = getattr(self._fmt, "show_more", None)
+        if fn is None:
+            return
+        fn(bool(on), keep=tuple(keep), labels=tuple(labels))
+        self.fields = self._fmt.fields()
+        if not self._baseline:
+            return
+        # What "unchanged" is compared with follows the list: a row that comes into it brings the value the
+        # file has for it, one that leaves it takes its own away - and gives it back if it is listed again.
+        known = dict(self._baseline)
+        listed = {f.path for f in self.fields}
+        base = []
+        for f in self.fields:
+            if f.path in known:
+                base.append((f.path, known[f.path]))
+            else:
+                base.append((f.path, self._unlisted.pop(f.path, f.value)))
+        for path, value in known.items():
+            if path not in listed:
+                self._unlisted[path] = value
+        self._baseline = tuple(base)
+
     def remove_entry(self, container: tuple, key) -> None:
         """Take back an add_entry (an Apply that failed after it): the document is as it was before."""
         self._fmt.remove_entry(container, key)
@@ -354,7 +448,7 @@ class SaveDocument:
         exactly *expected* - ``(label, kind, value)`` of every value, in order."""
         data = self._fmt.dump()
         probe = type(self._fmt)()
-        for attr in ("source_path", "game_dir", "_password", "_iv"):
+        for attr in ("source_path", "game_dir", "_password", "_iv", "more_shown"):
             if hasattr(self._fmt, attr):
                 setattr(probe, attr, getattr(self._fmt, attr))
         try:

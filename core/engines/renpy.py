@@ -677,12 +677,14 @@ class RenpySave:
         # the item, not a copy (equipment is cloned per piece). A list's items are the classes in its rows and in
         # the lists sharing one with it (an inventory the story emptied still has its snapshot elsewhere), never
         # those of an unrelated list ([party member, xp]).
-        own, as_is = {}, set()
+        own, as_is, in_rows = {}, set(), set()
         for label, outer in lists.items():
             own[label] = set()
             for row in outer.items:
                 obj, _count = self._row_parts(row)
                 own[label].add(obj.cls)
+                if obj.memo is not None:
+                    in_rows.add(obj.memo)
                 attrs = self._attrs(obj)
                 if id(obj) in globals_ and "is_equipped" not in attrs and "instance_id" not in attrs:
                     as_is.add(obj.cls)
@@ -714,6 +716,16 @@ class RenpySave:
                     continue
                 choices.append({"ref": node.memo, "id": str(a.get("id") or ""), "name": str(a.get("name") or key),
                                 "cls": node.cls, "global": globals_[id(node)], "key": key})
+            # One choice per item. The store can hold the same item twice - a variable a loop left pointing at
+            # one, a copy made along the way ("Wolf Loin" as store.wolf_meat and as store.loot_item) - and both
+            # were offered, one under the other. Kept: the object the game's own lists have in their rows, when
+            # one of them is; else the first met.
+            unique = {}
+            for c in choices:
+                kept = unique.get(c["key"])
+                if kept is None or (c["ref"] in in_rows and kept["ref"] not in in_rows):
+                    unique[c["key"]] = c
+            choices = list(unique.values())
             if choices:
                 choices.sort(key=lambda c: (c["cls"], c["name"].casefold()))
                 out.append({"box": ("rows", label), "label": label, "held": held, "choices": choices})

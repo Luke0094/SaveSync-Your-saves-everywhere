@@ -23,7 +23,26 @@ HEADER = b"LcfSaveData"
 
 # Top level (liblcf: ChunkSave).
 SAVE_SYSTEM = 0x65
+SAVE_ACTORS = 0x6C
 SAVE_INVENTORY = 0x6D
+
+# One actor of the actors chunk (liblcf: ChunkSaveActor), an array entry: what a hero is NOW. Level, experience
+# and HP / SP are there once the hero has been in the party (liblcf leaves them out at -1, "as the database has
+# it" - not offered then, there is no number to show); the four bonuses to attack, defence, spirit and agility are
+# left out at 0, and offered all the same, like the gold.
+ACTOR_NAMED = {
+    0x1F: "level",
+    0x20: "exp",
+    0x47: "hp",
+    0x48: "sp",
+    0x21: "max_hp_mod",
+    0x22: "max_sp_mod",
+    0x29: "attack_mod",
+    0x2A: "defense_mod",
+    0x2B: "spirit_mod",
+    0x2C: "agility_mod",
+}
+ACTOR_ZERO_DEFAULT = (0x29, 0x2A, 0x2B, 0x2C)
 
 # Inside the system chunk (liblcf: ChunkSaveSystem).
 SYS_SWITCHES_SIZE = 0x1F
@@ -34,6 +53,7 @@ SYS_SAVE_COUNT = 0x83
 
 # Inside the inventory chunk (liblcf: ChunkSaveInventory). These are the
 # numbers anyone actually opens a save editor to change.
+INV_PARTY = 0x02               # who is in the party: actor ids, 16-bit little-endian each
 INV_ITEM_SIZE = 0x0B           # how many kinds of item the party carries
 INV_ITEM_IDS = 0x0C            # their ids, 16-bit little-endian each
 INV_ITEM_COUNTS = 0x0D         # how many of each, a byte each (the engine's most is 99)
@@ -162,6 +182,24 @@ class LsdSave:
         ids = struct.unpack(f"<{len(counts)}H", ids_raw) if counts else ()
         return list(zip(ids, counts))
 
+    @staticmethod
+    def _actors(payload: bytes):
+        """[(actor id, [(field id, bytes)])] of the actors chunk, or None when it does not write back to the very
+        bytes it was read from (then its values are not offered: nothing of it is touched)."""
+        try:
+            entries = _read_array_ordered(payload)
+        except (LcfError, IndexError):
+            return None
+        return entries if _write_array(entries) == payload else None
+
+    def party(self) -> list:
+        """The ids of the actors in the party, in its order ([] when the save does not say)."""
+        at = self._inventory_at()
+        if at is None:
+            return []
+        raw = dict(read_chunks(self._chunks[at][1])[0]).get(INV_PARTY, b"")
+        return list(struct.unpack(f"<{len(raw) // 2}h", raw[:len(raw) // 2 * 2]))
+
     def _collect(self) -> list:
         out = []
         for i, (cid, payload) in enumerate(self._chunks):
@@ -178,6 +216,18 @@ class LsdSave:
                     except LcfError:
                         continue
                     out.append({"kind": "int", "name": name, "where": ("inventory", i, sub), "value": value})
+            elif cid == SAVE_ACTORS:
+                for actor_id, subs in self._actors(payload) or ():
+                    got = dict(subs)
+                    for sub, name in ACTOR_NAMED.items():
+                        if sub not in got and sub not in ACTOR_ZERO_DEFAULT:
+                            continue
+                        try:
+                            value = _signed(read_int(got[sub], 0)[0]) if sub in got else 0
+                        except LcfError:
+                            continue
+                        out.append({"kind": "int", "name": f"actor {actor_id}.{name}",
+                                    "where": ("actors", i, actor_id, sub), "value": value})
             elif cid == SAVE_SYSTEM:
                 subs = dict(read_chunks(payload)[0])
                 raw = subs.get(SYS_VARIABLES)
@@ -245,6 +295,18 @@ class LsdSave:
                 raise LcfError("no such value in this save")
         where = v["where"]
         kind = where[0]
+        if kind == "actors":
+            if not -(1 << 31) <= int(value) < (1 << 31):
+                raise LcfError("an actor's value is a 32-bit number")
+            cid, payload = self._chunks[where[1]]
+            entries = self._actors(payload)
+            subs = next((s for ident, s in entries or () if ident == where[2]), None)
+            if subs is None:
+                raise LcfError("no such actor in this save")
+            self._set_sub(subs, where[3], write_int(int(value)))
+            self._chunks[where[1]] = (cid, _write_array(entries))
+            v["value"] = value
+            return
         cid, subs, terminated = self._subs(where[1])
         got = dict(subs)
 
@@ -348,7 +410,10 @@ class LsdSave:
 # as the editor has it - there is no table of their own.
 
 DB_HEADER = b"LcfDataBase"
+DB_ACTORS = 0x0B
 DB_ITEMS = 0x0D
+DB_TROOPS = 0x0F
+DB_COMMON_EVENTS = 0x19
 DB_SWITCHES = 0x17
 DB_VARIABLES = 0x18
 DB_NAME = 0x01
@@ -370,6 +435,44 @@ def _read_struct(data: bytes, pos: int):
     return out, pos
 
 
+def _signed(value: int) -> int:
+    """A packed integer as the 32-bit signed number liblcf wrote (-1 is five bytes of it, read back as 2^32-1)."""
+    return value - (1 << 32) if value >= (1 << 31) else value
+
+
+def _read_array_ordered(data: bytes) -> list:
+    """[(id, [(field id, payload)])] for an array chunk's payload, the fields in the order they are in: what
+    _write_array puts back as it was."""
+    count, pos = read_int(data, 0)
+    if count > len(data):
+        raise LcfError("array count past its size")
+    out = []
+    for _ in range(count):
+        ident, pos = read_int(data, pos)
+        fields = []
+        while True:
+            cid, pos = read_int(data, pos)
+            if cid == 0:
+                break
+            size, pos = read_int(data, pos)
+            if pos + size > len(data):
+                raise LcfError("chunk runs past the end of the file")
+            fields.append((cid, data[pos:pos + size]))
+            pos += size
+        out.append((ident, fields))
+    if pos != len(data):
+        raise LcfError("array does not end where it should")
+    return out
+
+
+def _write_array(entries: list) -> bytes:
+    out = bytearray(write_int(len(entries)))
+    for ident, fields in entries:
+        out += write_int(ident)
+        out += write_chunks(fields, True)
+    return bytes(out)
+
+
 def _read_array(data: bytes) -> list:
     """[(id, {field id: payload})] for an array chunk's payload."""
     count, pos = read_int(data, 0)
@@ -384,15 +487,16 @@ def _read_array(data: bytes) -> list:
 
 
 def read_database_names(data: bytes) -> dict:
-    """{"switches": {id: raw name}, "variables": {...}, "items": {id: (raw name, item type)}} from RPG_RT.ldb's
-    bytes - the names as the file has them, in no encoding: the database does not say which (see
-    core.engines.rpgmaker_names). Entries with no name are left out."""
+    """{"switches": {id: raw name}, "variables": {...}, "actors": {...}, "items": {id: (raw name, item type)}}
+    from RPG_RT.ldb's bytes - the names as the file has them, in no encoding: the database does not say which
+    (see core.engines.rpgmaker_names). Entries with no name are left out."""
     n, pos = read_int(data, 0)
     if data[pos:pos + n] != DB_HEADER:
         raise LcfError("not an RPG Maker 2000/2003 database")
     top = dict(read_chunks(data[pos + n:])[0])
-    out = {"switches": {}, "variables": {}, "items": {}}
-    for cid, table in ((DB_SWITCHES, "switches"), (DB_VARIABLES, "variables"), (DB_ITEMS, "items")):
+    out = {"switches": {}, "variables": {}, "items": {}, "actors": {}}
+    for cid, table in ((DB_SWITCHES, "switches"), (DB_VARIABLES, "variables"), (DB_ITEMS, "items"),
+                       (DB_ACTORS, "actors")):
         if cid not in top:
             continue
         for ident, fields in _read_array(top[cid]):
@@ -407,6 +511,78 @@ def read_database_names(data: bytes) -> dict:
                 out[table][ident] = (raw, kind)
             else:
                 out[table][ident] = raw
+    return out
+
+
+# ── the game's events: what its maps and common events DO ───────────────────────────────────────────────────────
+#
+# A map (MapNNNN.lmu, "LcfMapUnit") keeps its events (0x51), each with pages (0x05), each with its commands
+# (0x34); the database keeps the common events (0x19, commands 0x16) and the battles' (troops 0x0F, pages 0x0B,
+# commands 0x0C). A command list is, per command: its code, its indent, a string (length, bytes) and its
+# parameters (count, then each) - all packed integers; liblcf: RawStruct<EventCommand>. Read only, for the links
+# the save editor shows (core.engines.rpgmaker_names).
+
+MAP_HEADER = b"LcfMapUnit"
+MAP_EVENTS = 0x51
+EVENT_PAGES = 0x05
+PAGE_COMMANDS = 0x34
+COMMON_COMMANDS = 0x16
+TROOP_PAGES = 0x0B
+TROOP_COMMANDS = 0x0C
+
+
+def read_commands(raw: bytes) -> list:
+    """[(code, indent, [parameters])] of one command list. What cannot be read ends the list where it is."""
+    out = []
+    pos = 0
+    try:
+        while pos < len(raw):
+            code, pos = read_int(raw, pos)
+            indent, pos = read_int(raw, pos)
+            size, pos = read_int(raw, pos)
+            pos += size
+            count, pos = read_int(raw, pos)
+            if count > len(raw) - pos:
+                break
+            params = []
+            for _ in range(count):
+                value, pos = read_int(raw, pos)
+                params.append(_signed(value))
+            if code:
+                out.append((code, indent, params))
+    except LcfError:
+        pass
+    return out
+
+
+def _body(data: bytes, header: bytes) -> dict:
+    n, pos = read_int(data, 0)
+    if data[pos:pos + n] != header:
+        raise LcfError("not the RPG Maker 2000/2003 file it should be")
+    return dict(read_chunks(data[pos + n:])[0])
+
+
+def map_command_lists(data: bytes) -> list:
+    """Every command list of a map's events (MapNNNN.lmu's bytes), one per page."""
+    out = []
+    for _event_id, event in _read_array(_body(data, MAP_HEADER).get(MAP_EVENTS, b"\x00")):
+        for _page_id, page in _read_array(event.get(EVENT_PAGES, b"\x00")):
+            if PAGE_COMMANDS in page:
+                out.append(read_commands(page[PAGE_COMMANDS]))
+    return out
+
+
+def database_command_lists(data: bytes) -> list:
+    """Every command list of the database (RPG_RT.ldb's bytes): the common events' and the battles' pages'."""
+    top = _body(data, DB_HEADER)
+    out = []
+    for _id, event in _read_array(top.get(DB_COMMON_EVENTS, b"\x00")):
+        if COMMON_COMMANDS in event:
+            out.append(read_commands(event[COMMON_COMMANDS]))
+    for _id, troop in _read_array(top.get(DB_TROOPS, b"\x00")):
+        for _page_id, page in _read_array(troop.get(TROOP_PAGES, b"\x00")):
+            if TROOP_COMMANDS in page:
+                out.append(read_commands(page[TROOP_COMMANDS]))
     return out
 
 

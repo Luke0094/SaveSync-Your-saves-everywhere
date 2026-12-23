@@ -545,6 +545,148 @@ def _game_links(system_file) -> dict:
     return out
 
 
+# The same ties for RPG Maker XP, VX and VX Ace. Their data is Ruby Marshal - Map001.rvdata2, CommonEvents,
+# Troops, loose in Data or packed in Game.rgss3a / .rgss2a / .rgssad - and their event commands are the ones
+# MV/MZ took over as they were: an RPG::EventCommand with @code, @indent and @parameters, 111 a conditional
+# branch (on a switch: [0, id, 0 = ON]; on a variable: [1, id, constant or variable, value, comparison]), 411
+# its "else", 126 / 127 / 128 change items / weapons / armors ([id, 0 = give]). The item texts print a variable
+# the same way, \V[n].
+_MARSHAL_EXTS = (".rvdata2", ".rvdata", ".rxdata")
+_MAX_MAPS = 999
+
+
+def _links_of_commands(commands, where: str, out: dict) -> None:
+    """The ties in ONE list of event commands, [(code, indent, parameters)] in the list's own order: what is
+    given or taken under a condition on a variable or a switch (a branch is what follows its condition at a
+    deeper indent, up to its "else" or its end)."""
+    branches = []          # [indent, (value, cond) | None, in its "else"]
+    for code, indent, params in commands:
+        while branches and indent <= branches[-1][0]:
+            if code == 411 and indent == branches[-1][0]:
+                branches[-1][2] = True              # (the "else": what follows is NOT under the condition)
+                break
+            branches.pop()
+        if code == 111:
+            branches.append([indent, _condition(params), False])
+        elif code in _BAG_CODES and branches:
+            try:
+                thing = (_BAG_CODES[code], int(params[0]))
+                gives = int(params[1]) == 0
+            except (ValueError, IndexError, TypeError):
+                continue
+            for _ind, cond, in_else in branches:
+                if cond and not in_else:
+                    value, test = cond
+                    _add_link(out, value, thing, "gives" if gives else "takes",
+                              "given_by" if gives else "taken_by", cond=test, where=where)
+
+
+def _marshal_command_lists(value, found: list) -> None:
+    """Every list of RPG::EventCommand under *value* (an event page's, a common event's, a troop page's), each
+    as [(code, indent, parameters)], appended to *found*."""
+    from core.engines.rubymarshal import RHash, RObject
+    stack = [value]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, list):
+            if v and isinstance(v[0], RObject) and v[0].cls.endswith("EventCommand"):
+                commands = []
+                for c in v:
+                    if not isinstance(c, RObject):
+                        continue
+                    iv = {str(k).lstrip("@"): x for k, x in c.ivars}
+                    code, indent, params = iv.get("code"), iv.get("indent"), iv.get("parameters")
+                    if isinstance(code, int) and isinstance(indent, int):
+                        commands.append((code, indent, params if isinstance(params, list) else []))
+                found.append(commands)
+            else:
+                stack.extend(v)
+        elif isinstance(v, RObject):
+            stack.extend(x for _k, x in v.ivars)
+        elif isinstance(v, RHash):
+            stack.extend(x for _k, x in v.pairs)
+
+
+def _marshal_data(source) -> dict:
+    """{file stem, lower case: bytes} of a XP/VX/Ace game's maps, common events, troops and bag tables - from
+    the files beside its System file, or out of its archive in one walk."""
+    kind, path = source
+    out = {}
+    if kind == KIND_RGSS:
+        from core.save_editor.crypt.rgss_archive import read_entries
+        stems = ["commonevents", "troops"] + [t.lower() for t in _BAG_TABLES] \
+            + [f"map{i:03d}" for i in range(1, _MAX_MAPS + 1)]
+        wanted = [f"data\\{stem}{ext}" for stem in stems for ext in _MARSHAL_EXTS]
+        for entry, data in read_entries(path, wanted).items():
+            out[entry.rsplit("\\", 1)[-1].rsplit(".", 1)[0]] = data
+        return out
+    folder, ext = Path(path).parent, Path(path).suffix
+    total = 0
+    for f in sorted(folder.glob("*" + ext)):
+        stem = f.stem.lower()
+        is_map = stem.startswith("map") and stem[3:].isdigit()
+        if not is_map and stem not in ("commonevents", "troops", "items", "weapons", "armors"):
+            continue
+        try:
+            size = f.stat().st_size
+            if size > _MAX_EVENTS_FILE or total + size > _MAX_EVENTS_TOTAL:
+                continue
+            out[stem] = f.read_bytes()
+            total += size
+        except OSError:
+            continue
+    return out
+
+
+def _game_links_marshal(source) -> dict:
+    """_game_links for a XP/VX/Ace game (see above): the same links, read from its Marshal data."""
+    from core.engines.rubymarshal import RObject, loads
+    files = _marshal_data(source)
+    out: dict = {}
+    # The bag's things whose own text prints a variable.
+    for table in _BAG_TABLES:
+        data = files.get(table.lower())
+        if not data or (b"V[" not in data and b"v[" not in data):
+            continue
+        try:
+            rows = loads(data)
+        except Exception as e:
+            logger.debug(f"Could not read {table}: {type(e).__name__}: {e}")
+            continue
+        for i, row in enumerate(rows if isinstance(rows, list) else ()):
+            if not i or not isinstance(row, RObject):
+                continue
+            iv = {str(k).lstrip("@"): x for k, x in row.ivars}
+            ident = _own_id(iv.get("id"), i)
+            for key in ("description", "note", "name"):
+                for line in _text(iv.get(key)).splitlines():
+                    for vm in _SHOWN_RE.finditer(line):
+                        var = int(vm.group(1))
+                        said = _clean_shown(line, var)
+                        if len(said) >= 3 and said != "#":
+                            _add_link(out, ("variables", var), (table.lower(), ident), "shown_in", "shows",
+                                      text=said)
+    # What an event gives or takes under a condition. A file with no branch or no change of the bag in it is
+    # not parsed at all.
+    for stem in sorted(files):
+        if stem in ("items", "weapons", "armors"):
+            continue
+        data = files[stem]
+        # (Marshal's integers: 111 is "i" and 111 + 5; 126 to 128, past 122, are "i", 1 and the number itself)
+        if b"i\x74" not in data or not any(b"i\x01" + bytes([code]) in data for code in _BAG_CODES):
+            continue
+        try:
+            lists: list = []
+            _marshal_command_lists(loads(data), lists)
+        except Exception as e:
+            logger.debug(f"Could not read {stem}: {type(e).__name__}: {e}")
+            continue
+        where = "CommonEvents" if stem == "commonevents" else stem.capitalize()
+        for commands in lists:
+            _links_of_commands(commands, where, out)
+    return out
+
+
 def _bag_files(source) -> dict:
     """{table: path} of the loose Items / Weapons / Armors files beside a loose System file."""
     kind, path = source
@@ -636,7 +778,7 @@ def _from_ldb(path) -> dict:
     db = read_database_names(Path(path).read_bytes())
     forced = _ini_codec(Path(path).parent)
     raws = [r for r in list(db["switches"].values()) + list(db["variables"].values())
-            + [r for r, _kind in db["items"].values()]]
+            + list(db.get("actors", {}).values()) + [r for r, _kind in db["items"].values()]]
     legacy = {} if forced else _legacy_codecs([r for r in raws if r and not _is_utf8(r)])
 
     def text(raw: bytes) -> str:
@@ -650,9 +792,9 @@ def _from_ldb(path) -> dict:
         return name if any(ch.isalnum() for ch in name) else ""
 
     out = {}
-    for table in ("switches", "variables", "items"):
+    for table in ("switches", "variables", "items", "actors"):
         got = {}
-        for ident, raw in db[table].items():
+        for ident, raw in db.get(table, {}).items():
             name = text(raw[0] if table == "items" else raw)
             if name:
                 got[ident] = name
@@ -758,6 +900,233 @@ def _match(label: str, family: str = ""):
     return None
 
 
+# The same ties for RPG Maker 2000 / 2003: its maps (MapNNNN.lmu beside RPG_RT.ldb) and the database's common
+# events and battles, read by core.engines.lcf. The commands MV still has under other numbers: 12010 a
+# conditional branch (the same parameters: [0, switch, 0 = ON] / [1, variable, constant or variable, value,
+# comparison]), 22010 its "else", 10320 a change of items ([0 = give, 0 = this item, its id, ...]). Weapons and
+# armour are items there, in the one table.
+_LCF_BRANCH, _LCF_ELSE, _LCF_ITEMS = 12010, 22010, 10320
+_MAX_LCF_MAPS = 9999
+
+
+def _game_links_lcf(source) -> dict:
+    from core.engines.lcf import database_command_lists, map_command_lists
+    folder = Path(source[1]).parent
+    out: dict = {}
+
+    def take(lists, where):
+        for commands in lists:
+            if not any(code == _LCF_ITEMS for code, _i, _p in commands):
+                continue
+            same = []
+            for code, indent, params in commands:
+                if code == _LCF_BRANCH:
+                    same.append((111, indent, params))
+                elif code == _LCF_ELSE:
+                    same.append((411, indent, params))
+                elif code == _LCF_ITEMS and len(params) >= 3 and params[1] == 0:
+                    same.append((126, indent, [params[2], 0 if params[0] == 0 else 1]))
+                else:
+                    same.append((0, indent, params))
+            _links_of_commands(same, where, out)
+
+    try:
+        take(database_command_lists(Path(source[1]).read_bytes()), "CommonEvents")
+    except Exception as e:
+        logger.debug(f"Could not read the database's events: {type(e).__name__}: {e}")
+    total = 0
+    for n, f in enumerate(sorted(folder.glob("Map[0-9]*.lmu"))):
+        if n >= _MAX_LCF_MAPS:
+            break
+        try:
+            size = f.stat().st_size
+            if size > _MAX_EVENTS_FILE or total + size > _MAX_EVENTS_TOTAL:
+                continue
+            total += size
+            take(map_command_lists(f.read_bytes()), f.stem)
+        except Exception as e:
+            logger.debug(f"Could not read {f.name}: {type(e).__name__}: {e}")
+    return out
+
+
+# A name that is a divider between groups of the database, not a thing: "-----Recovery Items", "##### Mana
+# #######", "■■■ Chapter 1 ■■■", "———". Nearly every game's Items / Weapons / Armors has some (the editor has no
+# other way to group entries). They keep their place beside a row that has one; they are not offered as something
+# to put in the bag.
+_DIVIDER_RE = re.compile(r"^\s*(?:[-=*#~＝－—―─━■□▼▲◆◇●○]{2,}.*|[-=*#~＝－—―─━]+)\s*$")
+
+
+def is_divider_name(name) -> bool:
+    return bool(_DIVIDER_RE.match(str(name or "")))
+
+
+# ── the party's own rows ────────────────────────────────────────────────────────────────────────────────────
+#
+# What a player looks for first in a save of tens of thousands of values: the party's money, each member's level,
+# HP and stats, and what it carries. Every RPG Maker keeps them in the same places under its own spelling:
+#
+#   MV/MZ      party._gold      party._actors.@a.0 = 3     actors._data.@a.3._hp     (MZ: no "@a")
+#   VX Ace     1.party.gold     1.party.actors.0 = 3       1.actors.data.3.hp
+#   XP / VX    Game_Party.gold  Game_Party.actors.0 = 3    Game_Actors.data.3.hp
+#   2000/2003  gold, steps, items.31 - whole labels (its save names nothing else of the party)
+_PARTY_STAT_RE = re.compile(r"(?:^|\.)(?:party|Game_Party)\._?(gold|steps)$")
+# (how the game went so far, kept with the system: battles fought, won and fled, saves made)
+_SYSTEM_STAT_RE = re.compile(r"(?:^|\.)(?:system|Game_System)\._?(?:battle|win|escape|save)_?[Cc]ount$")
+# (XP keeps the members themselves in the party, each with its actor_id, not their ids)
+_PARTY_MEMBER_RE = re.compile(r"(?:^|\.)(?:party|Game_Party)\._?actors\.(?:@a\.)?(\d+)(?:\.actor_id)?$")
+_ACTOR_RE = re.compile(r"(?:^|\.)(?:actors|Game_Actors)\._?data\.(?:@a\.)?(\d+)\._?(.+)$")
+# An actor's values worth listing: who it is, level and experience, HP / MP / TP as they are now, what was added
+# to its parameters (param_plus: max HP, max MP, attack, defence...), its class and what it has equipped. Not the
+# rest of the object: the battle's scratch values, its sprites, the table of experience per level.
+_ACTOR_STAT_RE = re.compile(
+    r"^(?:name|nickname|level|exp(?:\.\d+)?|hp|mp|tp|sp"
+    r"|param_?[Pp]lus\.(?:@a\.)?\d+"
+    r"|(?:maxhp|maxmp|maxsp|atk|def|spi|agi|str|dex|int)_plus"
+    r"|class_?[Ii]d"
+    r"|equips\.(?:@a\.)?\d+\._?item_?[Ii]d|weapon_id|armor\d_id)$")
+_LCF_ACTOR_RE = re.compile(r"^actor (\d+)\.(\w+)$")
+_LCF_GENERAL = ("gold", "steps", "battles", "victories", "defeats", "escapes", "save count")
+PARTY_VIEWS = ("general", "items", "weapons", "armors")
+# The order an actor's values are listed in (a Ruby save keeps them in no order at all): by what the name of
+# the value starts with.
+_ACTOR_ORDER = ("name", "nickname", "class", "level", "exp", "hp", "mp", "sp", "tp", "maxhp", "maxmp", "maxsp",
+                "max_hp", "max_sp", "param", "atk", "attack", "def", "spi", "str", "dex", "agi", "int", "equips",
+                "weapon", "armor")
+
+# What a row of an actor adds to: the parameter it is the bonus of, by the engine's own layout. MV, MZ and VX Ace
+# keep the eight in one list (param_plus), VX and XP one value each, 2000/2003 the six "mod" values. The number
+# the game shows is the class's value at the actor's level, plus its equipment, plus this.
+_PARAM_KEYS = ("mhp", "mmp", "atk", "def", "mat", "mdf", "agi", "luk")
+_PARAM_PLUS_RE = re.compile(r"param_?[Pp]lus\.(?:@a\.)?(\d)$")
+_PLUS_KEYS = {"maxhp_plus": "mhp", "maxmp_plus": "mmp", "maxsp_plus": "msp", "atk_plus": "atk", "def_plus": "def",
+              "spi_plus": "spi", "agi_plus": "agi", "str_plus": "str", "dex_plus": "dex", "int_plus": "int",
+              "max_hp_mod": "mhp", "max_sp_mod": "msp", "attack_mod": "atk", "defense_mod": "def",
+              "spirit_mod": "spi", "agility_mod": "agi"}
+_EQUIP_RE = re.compile(r"equips\.(?:@a\.)?(\d+)\._?(item_?[Ii]d|dataClass)$")
+
+
+def stat_key(label: str, family: str = "") -> str:
+    """Which parameter the row *label* is an actor's bonus to - "mhp", "mmp", "msp", "atk", "def", "mat",
+    "mdf", "agi", "luk", "spi", "str", "dex", "int" - or "" for any other row."""
+    if family == KIND_LCF:
+        m = _LCF_ACTOR_RE.match(label or "")
+        return _PLUS_KEYS.get(m.group(2), "") if m else ""
+    m = _ACTOR_RE.search(label or "")
+    if m is None:
+        return ""
+    tail = m.group(2)
+    pm = _PARAM_PLUS_RE.search(tail)
+    if pm:
+        return _PARAM_KEYS[int(pm.group(1))] if int(pm.group(1)) < len(_PARAM_KEYS) else ""
+    return _PLUS_KEYS.get(tail, "")
+
+
+def _actor_rank(field_name: str) -> int:
+    name = field_name.lstrip("_").lower()
+    # (the longest head that fits: "spirit_mod" is "spi", not "sp")
+    fits = [(len(head), i) for i, head in enumerate(_ACTOR_ORDER) if name.startswith(head)]
+    return max(fits)[1] if fits else len(_ACTOR_ORDER)
+
+
+def party_rows(fields, family: str = "", party=None) -> dict:
+    """The rows of *fields* that are the party's, by what a player looks for:
+
+        {"general": [rows],                     its gold, its steps, how many battles and saves
+         "actors": [{"id", "name", "in_party", "rows"}],   one per character the save keeps, the party's
+                                                members first and in its order: who it is, level, experience,
+                                                HP / MP, the bonus to each parameter, its equipment
+         "items": [rows], "weapons": [rows], "armors": [rows],            the bag, by table
+         "equips": {label: "weapons" | "armors"}}          which table an equipment row's number is an id of
+
+    Only the keys that have something; {} for a save that keeps none of this. *party*: the ids of the party's
+    members when the rows themselves do not say (2000/2003: core.engines.lcf.LsdSave.party)."""
+    out = {view: [] for view in PARTY_VIEWS}
+    members, by_actor, order, names, equips, slot_class = [], {}, [], {}, {}, {}
+
+    def keep(actor: int, tail: str, f) -> None:
+        if actor not in by_actor:
+            by_actor[actor] = []
+            order.append(actor)
+        by_actor[actor].append((_actor_rank(tail), len(by_actor[actor]), f))
+
+    if family == KIND_LCF:
+        members = [(n, int(a)) for n, a in enumerate(party or ())]
+        for f in fields:
+            label = getattr(f, "label", "") or ""
+            if label in _LCF_GENERAL:
+                out["general"].append(f)
+            elif _LCF_RE.match(label) and label.startswith("items."):
+                out["items"].append(f)
+            else:
+                m = _LCF_ACTOR_RE.match(label)
+                if m:
+                    keep(int(m.group(1)), m.group(2), f)
+    else:
+        for f in fields:
+            label = getattr(f, "label", "") or ""
+            if "party." not in label and "Party." not in label and "data." not in label \
+                    and "ystem." not in label:
+                continue
+            m = _BAG_RE.search(label)
+            if m:
+                out[m.group(1)].append(f)
+                continue
+            if _PARTY_STAT_RE.search(label) or _SYSTEM_STAT_RE.search(label):
+                out["general"].append(f)
+                continue
+            m = _PARTY_MEMBER_RE.search(label)
+            if m:
+                try:
+                    members.append((int(m.group(1)), int(getattr(f, "value", 0))))
+                except (TypeError, ValueError):
+                    pass
+                continue
+            m = _ACTOR_RE.search(label)
+            if m is None:
+                continue
+            actor, tail = int(m.group(1)), m.group(2)
+            em = _EQUIP_RE.match(tail)
+            if em and em.group(2) == "dataClass":       # (MV/MZ: what the slot holds, beside its id)
+                slot_class[(actor, int(em.group(1)))] = str(getattr(f, "value", "") or "")
+                continue
+            if not _ACTOR_STAT_RE.match(tail):
+                continue
+            keep(actor, tail, f)
+            if tail in ("name", "_name") and isinstance(getattr(f, "value", None), str):
+                names[actor] = f.value.strip()
+            if em:
+                equips[label] = (actor, int(em.group(1)))
+            elif tail == "weapon_id":
+                equips[label] = "weapons"
+            elif re.match(r"armor[2-9]_id$", tail):     # (armor1 is a second weapon for a two-sword actor)
+                equips[label] = "armors"
+    # Which table an equipment slot's number belongs to: MV/MZ say it per slot; VX Ace does not, and there the
+    # first slot is the weapon, the third on are armor (the second: a shield, or a second weapon - left unnamed).
+    for label, where in list(equips.items()):
+        if isinstance(where, str):
+            continue
+        said = slot_class.get(where, None)
+        if said is not None:
+            table = {"weapon": "weapons", "armor": "armors"}.get(said, "")
+        else:
+            table = "weapons" if where[1] == 0 else ("armors" if where[1] >= 2 else "")
+        if table:
+            equips[label] = table
+        else:
+            del equips[label]
+    in_party = list(dict.fromkeys(actor for _place, actor in sorted(members) if actor in by_actor))
+    actors = []
+    for actor in in_party + [a for a in order if a not in in_party]:
+        actors.append({"id": actor, "name": names.get(actor, ""), "in_party": actor in in_party,
+                       "rows": [f for _rank, _n, f in sorted(by_actor[actor], key=lambda r: r[:2])]})
+    found = {view: rows for view, rows in out.items() if rows}
+    if actors:
+        found["actors"] = actors
+    if found and equips:
+        found["equips"] = equips
+    return found
+
+
 def has_named_rows(fields, family: str = "") -> bool:
     """Whether any of *fields* is a switch, a variable or a thing in the party's bag names could go on."""
     return any(_match(getattr(f, "label", "") or "", family) for f in fields)
@@ -767,10 +1136,11 @@ _LINKS_CACHE: dict = {}
 
 
 def can_read_links(source) -> bool:
-    """Whether read_game_links has anything to read for *source*: MV/MZ games, whose data is plain JSON."""
+    """Whether read_game_links has anything to read for *source*: a MV/MZ game (its data is plain JSON), a
+    XP/VX/VX Ace one (Ruby Marshal, loose or in its archive), or a 2000/2003 one (its database and maps)."""
     try:
         kind, path = source
-        return kind == KIND_JSON and Path(path).is_file()
+        return kind in (KIND_JSON, KIND_MARSHAL, KIND_RGSS, KIND_LCF) and Path(path).is_file()
     except (TypeError, ValueError, OSError):
         return False
 
@@ -793,7 +1163,12 @@ def read_game_links(source) -> dict:
     if key in _LINKS_CACHE:
         return _LINKS_CACHE[key]
     try:
-        links = _game_links(source[1])
+        if source[0] == KIND_JSON:
+            links = _game_links(source[1])
+        elif source[0] == KIND_LCF:
+            links = _game_links_lcf(source)
+        else:
+            links = _game_links_marshal(source)
     except Exception as e:                     # display only: never fatal
         logger.debug(f"Could not read how the game ties its values to its items: {type(e).__name__}: {e}")
         links = {}
@@ -809,13 +1184,13 @@ def thing_of(label: str, family: str = ""):
     return _match(label or "", family)
 
 
-def game_links_for(label: str, links, names=None) -> list:
+def game_links_for(label: str, links, names=None, family: str = "") -> list:
     """How the game ties the row *label* to others (*links*: read_game_links), each with what the other is called
     when the game's names were read too (*names*: read_names): [{"to": (table, id), "name": "Silver Key", "rel",
     "cond", "text", "where"}]."""
     if not links:
         return []
-    hit = _match(label or "")
+    hit = _match(label or "", family)
     if hit is None:
         return []
     out = []

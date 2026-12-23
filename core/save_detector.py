@@ -1310,6 +1310,88 @@ def _looks_like_save_sibling(name_a: str, name_b: str) -> bool:
     return ma.group(1).lower() == mb.group(1).lower() and ma.group(3).lower() == mb.group(3).lower()
 
 
+# ── A numbered save set: one thing, however many files ──────────────────────
+#
+# A game that keeps its saves as loose files beside its program (Save01.rvdata2, Save02.rvdata2...) has no save
+# FOLDER to track - taking the install folder would back the whole game up - so each slot is a path of its own. They
+# are still one set: a slot written in 2022 belongs to it as much as the one written a minute ago, and so does the
+# slot the player has not used yet. Every route that finds one slot (a write seen by live tracking, a file the
+# watcher caught) used to take that slot alone, so which slots a game ended up with depended on which ones had
+# happened to be written while SaveSync was looking - and a new slot was never part of the game until it was
+# proposed and confirmed by hand. These helpers are the one answer to "what else is in this set".
+
+# How many entries of a folder are read looking for the rest of a set (an install folder is small; a folder this
+# big is not one that holds a handful of numbered slots).
+_SAVE_SET_SCAN_LIMIT = 2000
+
+
+def save_set_siblings(path_str: str) -> list[str]:
+    """The OTHER files of *path_str*'s numbered save set - same folder, same name but the slot number, same
+    extension (see _looks_like_save_sibling) - sorted by name; [] for a folder, a registry key, a file whose
+    name carries no number or one with no such neighbour. The file itself need not exist (a slot deleted in the
+    game still names its set); its folder must."""
+    s = str(path_str or "")
+    if not s or s.lower().startswith("registry:"):
+        return []
+    try:
+        p = Path(s)
+        name = p.name
+        if not name or not _SAVE_SLOT_RE.match(os.path.splitext(name)[0]):
+            return []
+        if p.is_dir():
+            return []
+        out = []
+        with os.scandir(p.parent) as it:
+            for n, e in enumerate(it):
+                if n >= _SAVE_SET_SCAN_LIMIT:
+                    break
+                try:
+                    if _looks_like_save_sibling(name, e.name) and e.is_file():
+                        out.append(str(p.parent / e.name))
+                except OSError:
+                    continue
+    except (OSError, ValueError):
+        return []
+    return sorted(out, key=lambda x: os.path.basename(x).lower())
+
+
+def complete_save_sets(paths, skip=()) -> list[str]:
+    """*paths* with the rest of every numbered save set among them added right after its first member found:
+    Save06.rvdata2 brings Save01, Save02, Save04 and Save05 along. *skip*: paths never added (what the user
+    excluded). Order kept, nothing listed twice (path_identity)."""
+    seen = {path_identity(p) for p in (paths or []) if p}
+    blocked = {path_identity(p) for p in (skip or ()) if p}
+    out: list[str] = []
+    for p in paths or []:
+        if not p:
+            continue
+        out.append(p)
+        for sib in save_set_siblings(p):
+            key = path_identity(sib)
+            if key in seen or key in blocked:
+                continue
+            seen.add(key)
+            out.append(sib)
+    return out
+
+
+def new_save_set_files(game_id: str, save_paths, extra_skip=()) -> list[str]:
+    """The files of the numbered save sets *save_paths* already track that are not on the list yet - the slot the
+    player used for the first time. Left out: what the user trashed for this game (Settings: excluded paths),
+    what they unticked in a detection panel, and *extra_skip*."""
+    skip = list(extra_skip or ())
+    if game_id:
+        try:
+            from core.config_manager import get_config
+            cfg = get_config()
+            skip += list((cfg.get("auto_scan_deleted_paths", {}) or {}).get(game_id) or [])
+            skip += list((cfg.get("auto_scan_deselected_paths", {}) or {}).get(game_id) or [])
+        except Exception:
+            pass
+    known = {path_identity(p) for p in (save_paths or []) if p}
+    return [p for p in complete_save_sets(list(save_paths or []), skip=skip) if path_identity(p) not in known]
+
+
 def _dir_has_recent_activity(path_str: str, since_ts: float, slack: float = 2.0,
                               max_entries_scanned: int = 300) -> bool:
     """Cheap freshness check for a candidate save location: True if the
@@ -2729,6 +2811,13 @@ def detect_save_paths(
                 if score >= 50 and _dir_has_recent_activity(p, since_ts):
                     _add(p, is_live_result=True)
                     logger.debug(f"Live-only: engine path passed recency check → {p}")
+                    # A save FILE beside the program is one slot of a set: the slot just written brings the
+                    # others along. Taken one by one - each only once it had been written while this was
+                    # looking - a game ended up with the slots of its last sessions and never the older ones
+                    # (Save04-06 of this week, never Save01-02 of years ago).
+                    for sib in save_set_siblings(p):
+                        _add(sib, is_live_result=True)
+                        logger.debug(f"Live-only: same save set → {sib}")
 
             # Registry-pointed folders (mixed games: progress in files at a
             # folder the game records under its own HKCU key). Same recency

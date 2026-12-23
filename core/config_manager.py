@@ -216,6 +216,8 @@ _DEFAULTS: dict[str, Any] = {
     "library_sort": "date_added",           # sort criterion for library page
     "library_card_format": "portrait",      # card view: "portrait" (the classic card) or "wide" (for wide covers)
     "library_sort_direction": "",           # "asc"/"desc" — empty = use criterion's natural default
+    "cheats_add_everywhere": False,         # save editor: "+" beside every table that can take an entry
+    "cheats_wolf_common_vars": False,       # save editor: list a Wolf RPG save's common events' own variables
     "library_folders": [],                  # [{name: str, color: str, id, mtime, children}, ...] user-defined folders
     # {folder id: when it was deleted}: travels with the folders, so a deletion reaches the other PC too
     # (core.folder_tree)
@@ -351,6 +353,8 @@ _VALIDATION_RULES: dict[str, Callable] = {
     "library_sort": lambda x: isinstance(x, str),
     "library_card_format": lambda x: x in ("portrait", "wide"),
     "library_sort_direction": lambda x: x in ("", "asc", "desc"),
+    "cheats_add_everywhere": lambda x: isinstance(x, bool),
+    "cheats_wolf_common_vars": lambda x: isinstance(x, bool),
     "library_folders": lambda x: isinstance(x, list) and all(
         isinstance(f, dict) and isinstance(f.get("name", ""), str)
         for f in x),

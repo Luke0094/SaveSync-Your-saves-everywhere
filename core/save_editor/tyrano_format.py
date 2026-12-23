@@ -40,6 +40,16 @@ class TyranoFormat(JsonFormat):
         from core.engines.tyrano import state_roots
         return state_roots(self.data)
 
+    def variable_of(self, path: tuple):
+        """("f" | "sf", name) of the game variable the value at *path* is, or belongs to: what a scenario file
+        calls it (core.engines.tyrano_code). A slot keeps its own under stat.f; an _sf.sav is the system ones."""
+        for path_root, _group in self._roots():
+            cut = len(path_root)
+            if tuple(path[:cut]) == tuple(path_root) and len(path) > cut:
+                scope = path_root[-1] if path_root and path_root[-1] in ("f", "sf") else "sf"
+                return scope, str(path[cut])
+        return None
+
     def fields(self) -> list:
         from core.engines.tyrano import at
         roots = self._roots()

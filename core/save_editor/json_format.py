@@ -6,9 +6,11 @@ class JsonFormat(_Format):
     """Plain JSON — Unity, many indie engines, and anything sane.
 
     When the file's own indent / newlines can be reproduced, the round trip
-    is byte-exact (``verify_exact`` flips on after load). Compact one-liners
-    and odd spacing fall back to value equality, which is what the open
-    gate checks for every non-exact format.
+    is byte-exact (``verify_exact`` flips on after load). A file written in
+    another style - its own spacing, a number's digits, ``\\/`` - is rewritten
+    as the very text that was read, with the changed values put in their places
+    (``json_spans``). Only when neither holds does it fall back to value
+    equality, which is what the open gate checks for every non-exact format.
     """
     name = "JSON"
     engine = "JSON"
@@ -25,6 +27,7 @@ class JsonFormat(_Format):
         self._newline = "\n"
         self._trailing_nl = False
         self.verify_exact = False
+        self._spans = None           # where each value is in the text read (json_spans), when a style cannot give it back
 
     def load(self, data: bytes) -> None:
         self._bom = data.startswith(b"\xef\xbb\xbf")
@@ -46,10 +49,29 @@ class JsonFormat(_Format):
                 # crushing to one line when the source had newlines.
                 self._indent = 2
         self.data = json.loads(text)
-        # Prefer the byte-exact gate when our style rebuild matches the file.
+        self._spans = None
+        if self._styled() != data:
+            from .json_spans import Spans
+            self._spans = Spans.of(text, self.data)
+        # Prefer the byte-exact gate when the rebuild matches the file.
         self.verify_exact = (self.dump() == data)
 
     def dump(self) -> bytes:
+        exact = self._exact()
+        return exact if exact is not None else self._styled()
+
+    def _exact(self) -> "bytes | None":
+        """The file as it was read with the changed values in their places, or None when that cannot be done
+        (see json_spans): the caller writes in a style."""
+        if self._spans is None:
+            return None
+        text = self._spans.rewrite(self.data)
+        if text is None:
+            return None
+        raw = text.encode("utf-8")
+        return (b"\xef\xbb\xbf" + raw) if self._bom else raw
+
+    def _styled(self) -> bytes:
         if self._indent is not None:
             text = json.dumps(self.data, ensure_ascii=False, indent=self._indent)
             if self._newline == "\r\n":

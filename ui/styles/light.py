@@ -370,6 +370,13 @@ QCheckBox::indicator:checked {
     border-color: #5a9400;
 }
 
+/* Some of a set ticked and some not (the save files of one folder): neither
+   empty nor full - it used to be drawn as empty, which read as "none". */
+QCheckBox::indicator:indeterminate {
+    background-color: #d4e0c0;
+    border-color: #5a9400;
+}
+
 /* ── ScrollBar ────────────────────────────────────────────────────── */
 QScrollBar:vertical {
     background: transparent;
@@ -2145,6 +2152,10 @@ QCheckBox::indicator:disabled {
    checked+disabled box rendered identically to an unticked one. */
 QCheckBox::indicator:checked:disabled {
     background-color: #d4e0c0;
+    border-color: #b8c8a0;
+}
+QCheckBox::indicator:indeterminate:disabled {
+    background-color: #e6ecdc;
     border-color: #b8c8a0;
 }
 

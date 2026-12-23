@@ -47,23 +47,20 @@ def _validate_wolf_body(payload: bytes) -> bool:
     trying ``WolfValues._locate``/``_parse_db`` for real, not just checking
     the shape of its first ~15 bytes.
 
-    Confirmed directly against real captured game data both ways: a
+    Confirmed directly against real captured game data: a
     correctly-decrypted ``SaveData02.sav`` payload loads cleanly (44,464
     real records) — this genuinely works, not just in theory. A
-    correctly-decrypted ``System.sav`` payload does NOT (raises "could not
-    find the variable database"), and that is CORRECT, not a bug: Wolf RPG
-    Editor's ``System.sav`` holds engine/system state, not the player
-    variable database this parser looks for — the same "could not find"
-    result the plain, unmodified ``WolfValues.load()`` path gives on it
-    too, independent of anything wolf_lz4-specific.
+    correctly-decrypted ``System.sav`` payload has a database with no table
+    in it, which the search by shape has nothing to find in: it is read by
+    the sections in front of the database instead (``WolfValues._no_tables``)
+    and passes here when those are found — the game's variables, exactly
+    where a save keeps them.
 
     That means this function is a real proof when it says yes, but a firm
     "no" from it does NOT mean "wrong seed/span" — it can also just mean
-    "this particular save file never had one". Callers use it as a FIRST,
-    stronger attempt with the cheap default as fallback (see
-    ``WolfLZ4Values.load``), never as the only check, so a save like
-    ``System.sav`` still opens via the same path it always did rather than
-    being refused outright.
+    "nothing in this particular file could be found that way". Callers use
+    it as a FIRST, stronger attempt with the cheap default as fallback (see
+    ``WolfLZ4Values.load``), never as the only check.
     """
     try:
         WolfValues(body_offset=0).load(payload, plain=payload)
@@ -252,10 +249,12 @@ def loads(raw: bytes, save_path=None, seed: int = None, progress=None,
     a caller stop an in-progress search immediately rather than waiting for
     *progress* to next be consulted — see that class's own docstring.
     """
-    from core.save_editor.crypt.wolf import find_project
+    from core.save_editor.crypt.wolf import find_project, find_system
 
     save = WolfLZ4Values()
-    save.load(raw, find_project(save_path) if save_path else None,
+    save._where = (save_path, game_dir)
+    save._system = find_system(save_path, game_dir) if (save_path or game_dir) else None
+    save.load(raw, find_project(save_path, game_dir) if (save_path or game_dir) else None,
               seed=seed, progress=progress, save_path=save_path,
               game_dir=game_dir, cancel_token=cancel_token)
     return save

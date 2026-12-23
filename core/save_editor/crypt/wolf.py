@@ -41,6 +41,8 @@ _STRING_FROM = 2000
 # short trailing section after the database; on every save examined it was
 # two bytes.
 _TAIL_SLACK = 8
+# A database with no table in it and the save's two closing bytes: the last seven bytes of a game's system file.
+_EMPTY_DB_TAIL = 7
 # Type counts are small. Searching past this is looking for coincidences.
 _MAX_TYPES = 255
 # How many types in a row may hold no fields before a reading is taken to be
@@ -112,41 +114,24 @@ class _Cursor:
 
 
 def read_project(path) -> list:
-    """The game's own database: (type name, field names, row names) per type.
+    """The game's own database: (type name, field names, row names) per type, from a .project file (a path,
+    or its bytes - a packed game's comes out of its archive).
 
-    Only used for labels. A game that packs this away simply gets numbered
-    labels instead.
+    Only used for labels. A game whose database cannot be read simply gets numbered labels instead.
 
-    Text is Shift-JIS (cp932) in every standard Wolf RPG Editor project —
-    but a Unicode-mode build (the same kind of build this engine's own
-    save files can flag, see ``_UTF8_FLAG``) writes this file as UTF-8
-    instead, with nothing here that says which up front. Decided once,
-    from whether the very first string strictly decodes as cp932: real
-    cp932 Japanese text decodes cleanly, and multi-byte UTF-8 misread as
-    cp932 reliably fails outright (a stray continuation byte lands
-    somewhere cp932 has no lead byte for) rather than silently decoding
-    into different-but-plausible-looking garbage. Proven on a real
-    Unicode-build project file, not assumed: cp932 raised on the 15th
-    byte of that file's very first name, and the same bytes are clean
-    UTF-8. Deciding this from an actual decode failure, instead of
-    defaulting to ``errors="replace"`` and moving on, is what this
-    format's own "never guess" standard means here — a swallowed decode
-    error used to just produce mojibake labels silently rather than
-    surface that the cp932 assumption was wrong for this build.
+    Text is Shift-JIS (cp932) in every standard Wolf RPG Editor project - but a Unicode-mode build (the same
+    kind of build this engine's own save files can flag, see ``_UTF8_FLAG``) writes this file as UTF-8
+    instead, with nothing here that says which up front: see _project_encoding for how it is told.
     """
-    data = Path(path).read_bytes()
+    data = path if isinstance(path, (bytes, bytearray)) else Path(path).read_bytes()
+    if len(data) < 8:
+        raise WolfSaveError("this database is too short")
     c = _Cursor(data)
 
     if struct.unpack_from("<I", data, 0)[0] > 0xFF:
         raise WolfSaveError("this database is encrypted")
 
-    probe = _Cursor(data)
-    probe.u32()                                   # type count — not the text
-    try:
-        probe.blob().rstrip(b"\x00").decode("cp932")
-        encoding = "cp932"
-    except UnicodeDecodeError:
-        encoding = "utf-8"
+    encoding = _project_encoding(data)
 
     def text() -> str:
         return c.blob().rstrip(b"\x00").decode(encoding, errors="replace")
@@ -180,25 +165,322 @@ def read_project(path) -> list:
     return types
 
 
-def find_project(save_path) -> "list | None":
-    """The game database that belongs to a save, if it is lying about."""
-    base = Path(save_path).parent
-    for rel in ("../Data/BasicData/CDataBase.project",
-                "Data/BasicData/CDataBase.project"):
-        candidate = (base / rel).resolve()
+# ── whose names a table's rows go by ─────────────────────────────────────────────────────────────────────────────
+#
+# The editor lets a type take its rows' names ("data IDs") from elsewhere instead of typing them: from the row's
+# own first text field, from the type before it, or from a type of another database - which is how the basic
+# system counts what the party carries: "所持アイテム個数" (items held) has a hundred unnamed rows, each the
+# count of the item of that number in the user database's "アイテム". The project file then has no name for
+# those rows; the setting is in the database's .dat, at the head of each type:
+#
+#     magic (11 bytes, the first 0 when the file is not encrypted), type count, then per type
+#     FE FF FF FF, the setting, field count, one index per field (1000 + n a number, 2000 + n a text),
+#     row count, then per row its numbers (4 bytes each) and its texts (length, bytes)
+#
+# The setting: 0 typed by hand, 1 the first text field, 2 the type before, 10000 + n / 20000 + n / 30000 + n the
+# type n of the system / user / changeable database. Worked out on a real basic-system game (2026-12): its
+# items, weapons and armour counts read 20002, 20003, 20004 - the user database's item, weapon and armour types.
+# A 3.x editor packs the file (read_dat) and can point at the other type by its name instead: 110000 / 120000 /
+# 130000, the name written after the field count (one real game: a changeable "shop stock" type named after the
+# user database's type of the same name).
+
+_DAT_MAGIC_LEN = 11
+_DAT_SEPARATOR = b"\xfe\xff\xff\xff"
+_DB_FILES = {1: "SysDatabase", 2: "DataBase", 3: "CDataBase"}       # (10000s, 20000s, 30000s)
+_MAX_ROWS = 100000
+_MAX_FIELDS = 10000
+_BY_NAME = 100000
+_MAX_DAT = 256 * 1024 * 1024
+
+
+_OLD_KEY_LEN = 10
+_OLD_PASSES = ((0, 1), (3, 2), (9, 5))     # (which byte of the key seeds a pass, how far apart its bytes are)
+
+
+def _unlock_old(data: bytes) -> bytes:
+    """What follows the key of a database file locked the way old editors (2.x) locked them: the file's first
+    ten bytes are the key, the first of them not zero, and the rest is XORed in three passes exactly as a save
+    is (core.engines.wolf), counted from the end of the key. As the public tools describe it; no game here is
+    locked this way, so what proves a reading is the file itself - its types must line up (read_dat)."""
+    from core.engines.wolf import _keystream
+    out = bytearray(data[_OLD_KEY_LEN:])
+    for seed_at, step in _OLD_PASSES:
+        part = out[::step]
+        if part:
+            key = _keystream(data[seed_at], len(part))
+            mixed = int.from_bytes(part, "big") ^ int.from_bytes(key[:len(part)], "big")
+            out[::step] = mixed.to_bytes(len(part), "big")
+    return bytes(out)
+
+
+def read_dat(path, encoding: str) -> list:
+    """[(setting, [each row's first text], the other type's name or "")] per type of a database's .dat (a path,
+    or the file's bytes). Raises WolfSaveError for one that does not read to its end, locked or not."""
+    data = path if isinstance(path, (bytes, bytearray)) else Path(path).read_bytes()
+    if len(data) < _DAT_MAGIC_LEN + 4:
+        raise WolfSaveError("this database is too short")
+    if data[0] != 0:
+        # (locked the old way: one byte, then the types as an unlocked file has them after its magic)
+        body = _unlock_old(data)[1:]
+        if body[4:8] != _DAT_SEPARATOR:
+            raise WolfSaveError("this database is encrypted")
+        data = b"\x00" * _DAT_MAGIC_LEN + body
+    body = data[_DAT_MAGIC_LEN:]
+    if len(data) > _DAT_MAGIC_LEN + 8:
+        # A newer editor (3.x) packs what follows the magic: the size it unpacks to, the size it takes here,
+        # then one LZ4 block. Told by the second number being exactly what is left of the file.
+        size, packed = struct.unpack_from("<II", data, _DAT_MAGIC_LEN)
+        if packed == len(data) - _DAT_MAGIC_LEN - 8 and 0 < size <= _MAX_DAT:
+            try:
+                import lz4.block
+                body = lz4.block.decompress(data[_DAT_MAGIC_LEN + 8:], uncompressed_size=size)
+            except Exception as e:
+                raise WolfSaveError(f"the database could not be unpacked ({e})") from e
+            if len(body) != size:
+                raise WolfSaveError("the database did not unpack to its size")
+    data = body
+    c = _Cursor(data, 0)
+    out = []
+    for _ in range(c.u32()):
+        if data[c.o:c.o + 4] != _DAT_SEPARATOR:
+            raise WolfSaveError("the database's types do not line up")
+        c.o += 4
+        setting = c.u32()
+        count = c.u32()
+        named = ""
+        if setting >= _BY_NAME:
+            # (3.x: the other type by its NAME, written here between the field count and the fields)
+            named = c.blob().rstrip(b"\x00").decode(encoding, errors="replace")
+        if count > _MAX_FIELDS:
+            raise WolfSaveError("field count out of range")
+        kinds = [c.u32() for _ in range(count)]
+        numbers = sum(1 for k in kinds if k < 2000)
+        texts = len(kinds) - numbers
+        rows = c.u32()
+        if rows > _MAX_ROWS:
+            raise WolfSaveError("row count out of range")
+        firsts = []
+        for _ in range(rows):
+            c.o += 4 * numbers
+            first = ""
+            for n in range(texts):
+                raw = c.blob()
+                if n == 0:
+                    first = raw.rstrip(b"\x00").decode(encoding, errors="replace")
+            firsts.append(first)
+        out.append((setting, firsts, named))
+    if c.o > len(data):
+        raise WolfSaveError("the database did not end where it should")
+    return out
+
+
+def _project_encoding(path) -> str:
+    """cp932, or UTF-8 for a Unicode build, from the first names of a database's .project (a path, or its
+    bytes): the type's name, its fields', its rows'.
+
+    Decided by whether those names are valid UTF-8, not by whether they are valid cp932: Japanese in UTF-8
+    often IS a valid run of cp932 codes (a real Unicode game's user database, 2026-12: its first type's name
+    read as two kanji and a half-width kana, and every item name after it came out as mojibake), while cp932
+    text passing for UTF-8 takes a coincidence in every single name. Names without a byte over 0x7F say
+    nothing and are skipped."""
+    data = path if isinstance(path, (bytes, bytearray)) else Path(path).read_bytes()
+    probe = _Cursor(data)
+    seen = 0
+    try:
+        types = probe.u32()
+        if not types:
+            return "cp932"
+        names = [probe.blob()]
+        for _ in range(2):                                 # (the field names, then the row names)
+            for _ in range(min(probe.u32(), 4096)):
+                names.append(probe.blob())
+    except (WolfSaveError, struct.error, IndexError):
+        names = locals().get("names") or []
+    for raw in names:
+        raw = raw.rstrip(b"\x00")
+        if not raw or max(raw) < 0x80:
+            continue
+        seen += 1
         try:
-            if not candidate.is_file():
+            raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return "cp932"
+        if seen >= 64:
+            break
+    return "utf-8" if seen else "cp932"
+
+
+def _name_rows(read, cdb: list) -> list:
+    """*cdb* (CDataBase.project's types) with the rows it leaves unnamed given the names their setting points
+    at. *read* gives a file of the game's BasicData by its name (bytes, or None). What cannot be read leaves
+    the type as it was: the names are extra."""
+    loaded = {3: cdb}
+    dats = {}
+
+    def database(db: int):
+        if db not in loaded:
+            try:
+                raw = read(_DB_FILES[db] + ".project")
+                loaded[db] = read_project(raw) if raw is not None else None
+            except (OSError, WolfSaveError, struct.error, KeyError, IndexError):
+                loaded[db] = None
+        return loaded[db]
+
+    def dat(db: int):
+        if db not in dats:
+            try:
+                project = read(_DB_FILES[db] + ".project")
+                raw = read(_DB_FILES[db] + ".dat")
+                dats[db] = (read_dat(raw, _project_encoding(project))
+                            if raw is not None and project is not None else None)
+            except (OSError, WolfSaveError, struct.error, KeyError, IndexError):
+                dats[db] = None
+        return dats[db]
+
+    def names(db: int, t: int, depth: int = 0) -> list:
+        types = database(db)
+        if types is None or not 0 <= t < len(types) or depth > 8:
+            return []
+        rows = list(types[t][2])
+        layout = dat(db)
+        if layout is None or t >= len(layout):
+            return rows
+        setting, firsts, named = layout[t]
+        other = []
+        if setting == 1:
+            other = firsts
+        elif setting == 2 and t > 0:
+            other = names(db, t - 1, depth + 1)
+        elif 10000 <= setting < 40000:
+            other = names(setting // 10000, setting % 10000, depth + 1)
+        elif _BY_NAME + 10000 <= setting < _BY_NAME + 40000 and named:
+            there = database((setting - _BY_NAME) // 10000) or []
+            at = next((n for n, (type_name, _f, _r) in enumerate(there) if type_name == named), None)
+            if at is not None and ((setting - _BY_NAME) // 10000, at) != (db, t):
+                other = names((setting - _BY_NAME) // 10000, at, depth + 1)
+        # (the type it points at may be the longer one: a save's table grows past the rows the game ships it
+        # with - the party's weapons, one row per weapon it was ever given - and those rows are named there too)
+        return [row or (other[n] if n < len(other) else "") for n, row in enumerate(rows)] + list(other[len(rows):])
+
+    out = []
+    for t, (name, fields, rows) in enumerate(cdb):
+        try:
+            # (a changeable type named by its own first text: the save has the text as it is NOW - see _label)
+            layout = dat(3)
+            if layout is not None and t < len(layout) and layout[t][0] == 1:
+                out.append((name, fields, rows))
                 continue
-            st = candidate.stat()
-            key = (str(candidate).lower(), st.st_size, st.st_mtime_ns)
-            if key not in _PROJECTS:
-                if len(_PROJECTS) >= _PROJECT_KEEP:
-                    _PROJECTS.clear()
-                _PROJECTS[key] = read_project(candidate)
-            return _PROJECTS[key]
-        except (OSError, WolfSaveError, struct.error) as e:
-            logger.debug(f"Could not read {candidate}: {e}")
+            out.append((name, fields, names(3, t)))
+        except (WolfSaveError, struct.error, IndexError, RecursionError):
+            out.append((name, fields, rows))
+    return out
+
+
+def find_game(save_path, game_dir=None):
+    """The game a save belongs to, as its data (core.engines.wolf_archive.WolfData), or None: the folder the
+    save's own folder is in ("Save" beside "Data"), that folder itself, then *game_dir* - where the library
+    says the game is installed, which is what finds it for a save opened out of a backup. A game counts when
+    its database is there, loose or inside its archives."""
+    from core.engines.wolf_archive import WolfData
+    places = []
+    if save_path:
+        base = Path(save_path).parent
+        places += [base.parent, base]
+    if game_dir:
+        places.append(Path(game_dir))
+    seen = set()
+    for folder in places:
+        try:
+            folder = folder.resolve()
+        except OSError:
+            continue
+        if str(folder).lower() in seen:
+            continue
+        seen.add(str(folder).lower())
+        try:
+            data = folder / "Data"
+            if not ((data / "BasicData" / "CDataBase.project").is_file() or (data / "BasicData.wolf").is_file()
+                    or (folder / "Data.wolf").is_file()):
+                continue
+        except OSError:
+            continue
+        game = WolfData(folder)
+        if game.read("BasicData/CDataBase.project") is not None:
+            return game
     return None
+
+
+def find_project(save_path, game_dir=None) -> "list | None":
+    """The game database that belongs to a save, if it can be found (find_game): CDataBase.project's types,
+    their unnamed rows named from where the game points them (_name_rows)."""
+    try:
+        game = find_game(save_path, game_dir)
+    except Exception as e:                                   # (labels only: never the reason a save won't open)
+        logger.debug(f"Could not look for the game of {save_path}: {type(e).__name__}: {e}")
+        return None
+    if game is None:
+        return None
+    key = (str(game.folder).lower(),) + game.stamp("BasicData")
+    if key in _PROJECTS:
+        return _PROJECTS[key]
+    try:
+        types = read_project(game.read("BasicData/CDataBase.project"))
+    except (OSError, WolfSaveError, struct.error, TypeError) as e:
+        logger.debug(f"Could not read the database of {game.folder}: {e}")
+        return None
+    try:
+        types = _name_rows(lambda name: game.read("BasicData/" + name), types)
+    except Exception as e:                                   # (display only)
+        logger.debug(f"Could not name the rows of {game.folder}: {type(e).__name__}: {e}")
+    if len(_PROJECTS) >= _PROJECT_KEEP:
+        _PROJECTS.clear()
+    _PROJECTS[key] = types
+    return types
+
+
+def find_system(save_path, game_dir=None) -> "list | None":
+    """The system database of the game a save belongs to (find_game), SysDatabase.project's types: its rows are
+    what the game calls its maps, its variables and its strings. None when the game or the file is not found."""
+    try:
+        game = find_game(save_path, game_dir)
+        if game is None:
+            return None
+        key = ("system", str(game.folder).lower()) + game.stamp("BasicData")
+        if key in _PROJECTS:
+            return _PROJECTS[key]
+        data = game.read("BasicData/SysDatabase.project")
+        types = read_project(data) if data else None
+    except Exception as e:                                   # (names only: never the reason a save won't open)
+        logger.debug(f"Could not read the system database for {save_path}: {type(e).__name__}: {e}")
+        return None
+    if len(_PROJECTS) >= _PROJECT_KEEP:
+        _PROJECTS.clear()
+    _PROJECTS[key] = types
+    return types
+
+
+def find_common_names(save_path, game_dir=None) -> "dict | None":
+    """{common event: (its name, [what it calls each of its own variables])} for the game a save belongs to
+    (find_game), from its common events. None when the game or the file is not found, or is locked."""
+    try:
+        game = find_game(save_path, game_dir)
+        if game is None:
+            return None
+        key = ("commons", str(game.folder).lower()) + game.stamp("BasicData")
+        if key in _PROJECTS:
+            return _PROJECTS[key]
+        from core.engines.wolf_events import read_common_events
+        data = game.read("BasicData/CommonEvent.dat")
+        names = {}
+        if data:
+            read_common_events(data, names)
+    except Exception as e:                                   # (names only: the variables are listed numbered)
+        logger.debug(f"Could not read the common events' names for {save_path}: {type(e).__name__}: {e}")
+        return None
+    if len(_PROJECTS) >= _PROJECT_KEEP:
+        _PROJECTS.clear()
+    _PROJECTS[key] = names or None
+    return names or None
 
 
 class WolfValues:
@@ -220,6 +502,14 @@ class WolfValues:
         self._type_count = 0
         self._parse_end = 0
         self._body_offset = body_offset
+        self._types = None        # the game's database, when it was found (see _label)
+        self._system = None       # the game's system database, which names its variables (see _read_state)
+        self._grown = []          # the rows added to a bag table, to take back (see grow)
+        # The common events' own variables, listed only when asked for (show_commons).
+        self._where = (None, None)    # the save's path and the game's folder: where their names come from
+        self._state = None            # what wolf_state.locate found
+        self._commons_listed = None   # ((event, variable), ...) listed now; None when none is
+        self._commons_recs = {}       # (event, variable) -> its record, made the first time it is listed
 
     # ── reading ──────────────────────────────────────────────────────────────
 
@@ -258,8 +548,31 @@ class WolfValues:
                 f"header={raw[:self._body_offset].hex()}")
         if len(self.plain) > _UTF8_FLAG_AT and self.plain[_UTF8_FLAG_AT] == _UTF8_FLAG:
             self._encoding = "utf-8"
+        elif plain is not None and len(raw) > _UTF8_FLAG_AT and raw[_UTF8_FLAG_AT] == _UTF8_FLAG:
+            # (a body unlocked by a subclass has no header of its own: the flag is in the file's, which stays
+            # in the clear - without it a Unicode game's texts were read, and written back, as Shift-JIS)
+            self._encoding = "utf-8"
 
         best = self._locate(len(project) if project else 0, on_tick=on_tick)
+        if best is None and project:
+            # A save of another version of its game: an update that adds a table to the game's database
+            # leaves every earlier save one table short, and the game goes on reading them. Insisting on the
+            # count the game has NOW found nothing in such a save, which was then called unreadable - while
+            # the same file, opened with no game beside it, opened. So: found by its shape alone, as that
+            # one is; and named by the game only where the tables both have are the same tables.
+            best = self._locate(0, on_tick=on_tick)
+            if best is not None:
+                if self._names_fit(best[2], project):
+                    logger.info(f"Wolf save: {best[1]} tables where the game now has {len(project)} - a save "
+                                f"of another version of it; named by the game all the same")
+                else:
+                    logger.info(f"Wolf save: {best[1]} tables, not the {len(project)} of the game it was "
+                                f"opened with, and not the same ones: shown without that game's names")
+                    project = None
+                    self._system = None
+                    self._where = (None, None)
+        if best is None:
+            best = self._no_tables()
         if best is None:
             # A wider window than the marker-mismatch case above: _locate()
             # scanning the WHOLE file and still finding nothing means the
@@ -282,6 +595,9 @@ class WolfValues:
                 f"{self.plain[self._body_offset:self._body_offset + window].hex()})")
         self._db_offset, self._type_count, self._records = best
         self._label(project)
+        self._read_state()
+        if not self._records:
+            raise WolfSaveError("this save holds nothing that can be edited")
         logger.info(f"Wolf save: {len(self._records)} values, database at "
                     f"0x{self._db_offset:x} ({self._type_count} types)")
 
@@ -406,7 +722,239 @@ class WolfValues:
         self._parse_end = c.o
         return out
 
+    # ── the party's own tables (the editor's basic system) ───────────────────────────────────────────────────
+    #
+    # A game is free to keep its party anywhere; most keep the tables the editor ships with, under the names it
+    # gives them: the heroes' sheets (name, level, HP, attack... one row each), the party (its money, who is in
+    # it) and how many of each item, weapon and armour it holds. Found by those names, so a game that renamed
+    # or replaced them simply has no such view. A type marked "×" is the system's scratch space.
+
+    _HEROES, _PARTY = "主人公ステータス", "パーティー情報"
+    _BAGS = (("items", "所持アイテム"), ("weapons", "所持武器"), ("armors", "所持防具"))
+
+    def party(self) -> dict:
+        """{"general": [value numbers], "actors": [{"id", "name", "in_party", "rows": [value numbers]}],
+        "items": [...], "weapons": [...], "armors": [...]} - the places in values() of the party's own rows;
+        only the keys that have something, {} without the game's database."""
+        types = self._types or []
+        if not types:
+            return {}
+        kinds = {}
+        for t, (name, _fields, _rows) in enumerate(types):
+            plain = name.lstrip("┣┗┏├└│ 　■□")
+            if plain == self._HEROES:
+                kinds[t] = "actors"
+            elif plain == self._PARTY:
+                kinds[t] = "general"
+            elif not name.lstrip().startswith("×"):
+                for view, word in self._BAGS:
+                    if word in plain:
+                        kinds[t] = view
+        out, heroes, members = {}, {}, []
+        for i, rec in enumerate(self._records):
+            kind = kinds.get(rec["type"])
+            if kind is None:
+                continue
+            if kind == "actors":
+                heroes.setdefault(rec["row"], []).append(i)
+                continue
+            out.setdefault(kind, []).append(i)
+            if kind == "general" and rec["kind"] == "int" and rec["field"] >= 1:
+                members.append(rec["value"])          # (after the money: who is in each place, -1 for nobody)
+        actors = []
+        for row, places in heroes.items():
+            recs = [self._records[i] for i in places]
+            t = recs[0]["type"]
+            name = next((str(r["value"]).strip() for r in recs if r["kind"] == "str"), "")
+            if not name and row < len(types[t][2]):
+                name = types[t][2][row]
+            if not name or not any(ch.isalnum() for ch in name) or (name[0] in "【［[<＜" and name[-1] in "】］]>＞"):
+                continue             # (a sheet nobody was written on, a "-----" or a "【 samples below 】" divider)
+            actors.append({"id": row, "name": name, "in_party": row in members, "rows": places})
+        actors.sort(key=lambda a: (members.index(a["id"]) if a["in_party"] else len(members), a["id"]))
+        if actors:
+            out["actors"] = actors
+        return out
+
+    def bag_things(self) -> dict:
+        """{value number: ("items" | "weapons" | "armors", the thing's number)} for the values counting what the
+        party carries: the first number of each row of the bag tables, a row's place being the thing's number in
+        the game's database (which is also how its name is found). {} without the game's database."""
+        bags = {}
+        for t, (name, _fields, _rows) in enumerate(self._types or []):
+            plain = name.lstrip("┣┗┏├└│ 　■□")
+            if plain in (self._HEROES, self._PARTY) or name.lstrip().startswith("×"):
+                continue
+            for view, word in self._BAGS:
+                if word in plain:
+                    bags[t] = view
+        out = {}
+        for i, rec in enumerate(self._records):
+            view = bags.get(rec["type"])
+            if view is not None and rec["kind"] == "int" and rec["field"] == 0:
+                out[i] = (view, rec["row"])
+        return out
+
+    # ── a bag table that is shorter than the game's list ────────────────────────────────────────────────────
+    #
+    # A save's table can have fewer rows than the game has things: the game itself adds a row the first time it
+    # writes past the end (a save here had 101 rows of weapons where the game ships 96 and lists 112). Until
+    # then a thing never handed out has no row to edit. Giving one in advance is that same step: the rows up to
+    # it are added at the table's end, all zero, and the table's row count says so.
+
+    def _table(self, t: int):
+        """(where the row count is, rows, number fields per row, where the rows end) of the type *t* as the
+        save holds it, or None for one this cannot extend: no row yet, or one with texts in it."""
+        recs = [rec for rec in self._records if rec["type"] == t and rec.get("state") is None]
+        if not recs or any(rec["kind"] != "int" for rec in recs):
+            return None
+        rows = max(rec["row"] for rec in recs) + 1
+        fields = sorted({rec["field"] for rec in recs})
+        if len(recs) != rows * len(fields):
+            return None
+        first = min(rec["offset"] for rec in recs)
+        end = max(rec["offset"] + rec["length"] for rec in recs)
+        if end - first != 4 * len(recs) or first < 4 \
+                or struct.unpack_from("<I", self.plain, first - 4)[0] != rows:
+            return None
+        return first - 4, rows, fields, end
+
+    def bag_room(self) -> dict:
+        """{"items" | "weapons" | "armors": {number: name}} of the things the game lists past the end of the
+        save's bag tables (grow gives one). {} without the game's database, or when every table is whole."""
+        seen = {}
+        for view, _row in self.bag_things().values():
+            seen.setdefault(view, None)
+        out = {}
+        for t, (name, _fields, names) in enumerate(self._types or []):
+            plain = name.lstrip("┣┗┏├└│ 　■□")
+            view = next((v for v, word in self._BAGS if word in plain), None)
+            if view is None or view not in seen or view in out or name.lstrip().startswith("×"):
+                continue
+            table = self._table(t)
+            if table is None:
+                continue
+            # (a row that is only a line of dashes divides the game's list: it is not a thing to hand out)
+            more = {n: names[n] for n in range(table[1], min(len(names), _MAX_ROWS))
+                    if names[n] and any(ch.isalnum() for ch in names[n])}
+            if more:
+                out[view] = more
+        return out
+
+    def _bag_type(self, view: str):
+        for t, (name, _fields, _names) in enumerate(self._types or []):
+            plain = name.lstrip("┣┗┏├└│ 　■□")
+            if not name.lstrip().startswith("×") and any(v == view and word in plain for v, word in self._BAGS):
+                return t
+        return None
+
+    def grow(self, view: str, number: int, value: int) -> None:
+        """Give the bag table *view* the rows it lacks up to the thing *number*, and that thing the count
+        *value*. Raises WolfSaveError when the table is not one this can extend, or already has the row."""
+        t = self._bag_type(view)
+        table = self._table(t) if t is not None else None
+        if table is None:
+            raise WolfSaveError("this table cannot take new rows")
+        count_at, rows, fields, end = table
+        if not rows <= number < _MAX_ROWS:
+            raise WolfSaveError("the row is already there, or out of range")
+        added = number + 1 - rows
+        size = 4 * len(fields) * added
+        for rec in self._records:                       # (what follows the table moves down by its new rows)
+            if rec["offset"] >= end:
+                rec["offset"] += size
+        self.plain = (self.plain[:count_at] + struct.pack("<I", number + 1) + self.plain[count_at + 4:end]
+                      + bytes(size) + self.plain[end:])
+        name, field_names, row_names = self._types[t]
+
+        def coordinates(rec) -> str:
+            return f"  #{rec['type']}.{rec['row']}.{rec['field']}"
+
+        at = end
+        new = []
+        for r in range(rows, number + 1):
+            row = row_names[r] if r < len(row_names) and row_names[r] else f"row {r}"
+            for f in fields:
+                field = field_names[f] if f < len(field_names) and field_names[f] else f"field {f}"
+                new.append({"type": t, "row": r, "field": f, "kind": "int", "value": 0, "offset": at,
+                            "length": 4, "label": f"{name or f'type {t}'} / {row} / {field}"})
+                at += 4
+        # Named as a fresh reading of the save names them (_label): a name more than one value has - a
+        # table's separator rows are all called the same - carries its coordinates on every one of them. So
+        # a value that was alone under its name until now gets them too (and gives them back in shrink).
+        wanted = {rec["label"] for rec in new}
+        same = {}
+        for rec in self._records:
+            if rec.get("state") is None:
+                label, own = rec["label"], coordinates(rec)
+                base = label[:-len(own)] if label.endswith(own) else label
+                if base in wanted:
+                    same.setdefault(base, []).append(rec)
+        for rec in new:
+            same.setdefault(rec["label"], []).append(rec)
+        renamed = []
+        fresh = {id(rec) for rec in new}
+        for base, recs in same.items():
+            if len(recs) > 1:
+                for rec in recs:
+                    if rec["label"] == base:
+                        if id(rec) not in fresh:
+                            renamed.append((rec, base))
+                        rec["label"] = base + coordinates(rec)
+        self._records.extend(new)
+        self._grown.append((count_at, rows, end, size, new, renamed))
+        self.set_value(len(self._records) - len(fields) + 0, int(value))
+
+    def shrink(self) -> None:
+        """Take back the last grow."""
+        count_at, rows, end, size, new, renamed = self._grown.pop()
+        gone = {id(rec) for rec in new}
+        self._records = [rec for rec in self._records if id(rec) not in gone]
+        for rec, label in renamed:
+            rec["label"] = label
+        self.plain = (self.plain[:count_at] + struct.pack("<I", rows) + self.plain[count_at + 4:end]
+                      + self.plain[end + size:])
+        for rec in self._records:
+            if rec["offset"] >= end + size:
+                rec["offset"] -= size
+
+    def _no_tables(self):
+        """(offset, 0, []) when the database is there and holds no table, else None. That is the game's system
+        file (System.sav): written exactly as a save is - the game's variables, its strings, the common events'
+        own - with an empty database, which the search by shape has nothing to find in. So the sections before
+        it are walked instead (crypt.wolf_state), and the walk has to end on a table count of zero with only
+        the save's closing bytes after it."""
+        from core.save_editor.crypt.wolf_state import before_database, locate
+        at = before_database(self.plain, self._body_offset)
+        if at is None:
+            # A file version the walk does not know: the empty database is then where a save ends - a byte,
+            # the count of zero, the two closing bytes - and what proves it is the variables found in front
+            # of it by their shape.
+            at = len(self.plain) - _EMPTY_DB_TAIL
+            if at <= self._body_offset or locate(self.plain, self._body_offset, at, bare=True) is None:
+                return None
+        if at + 5 > len(self.plain):
+            return None
+        if struct.unpack_from("<I", self.plain, at + 1)[0] != 0 or len(self.plain) - (at + 5) > _TAIL_SLACK:
+            return None
+        self._parse_end = at + 5
+        return (at, 0, [])
+
+    @staticmethod
+    def _names_fit(records, project) -> bool:
+        """Whether *project* (the game's database) describes the tables of a save that holds a different
+        number of them: nine in ten of the tables both have, with a row in the save, must have as many fields
+        as the game gives names to. A game updated since the save was written passes; another game's does not."""
+        fields = {}
+        for rec in records:
+            if rec["row"] == 0 and rec["field"] >= fields.get(rec["type"], 0):
+                fields[rec["type"]] = rec["field"] + 1
+        both = [t for t in fields if t < len(project)]
+        same = sum(1 for t in both if fields[t] == len(project[t][1]))
+        return bool(both) and same * 10 >= len(both) * 9
+
     def _label(self, project) -> None:
+        self._types = project
         counts = Counter()
         for rec in self._records:
             t, r, f = rec["type"], rec["row"], rec["field"]
@@ -431,9 +979,118 @@ class WolfValues:
 
     # ── the values ───────────────────────────────────────────────────────────
 
+    # ── the game's variables (the section before the database) ──────────────────────────────────────────────
+
+    _FRONT = ("variables", "strings")
+
+    def _read_state(self) -> None:
+        """The game's variables, its strings and each map event's own variables (crypt.wolf_state), added
+        after the database's values, which keep their places. Never fatal: a save whose section cannot be
+        reached in a way that proves itself shows its database alone, as it always did."""
+        try:
+            from core.save_editor.crypt.wolf_state import locate, records
+            found = locate(self.plain, self._body_offset, self._db_offset, bare=not self._type_count)
+            if found is None:
+                logger.info("Wolf save: the variables' section was not found; the database alone is shown")
+                return
+            extra = records(self.plain, found, self._encoding, self._system)
+        except Exception as e:
+            logger.debug(f"Wolf save: could not read the variables' section: {type(e).__name__}: {e}")
+            return
+        self._state = found
+        taken = {rec["label"] for rec in self._records}
+        for rec in extra:
+            if rec["label"] in taken:          # (a database type of the same name: the label has to stay unique)
+                rec["label"] += "  #var"
+        self._records.extend(extra)
+        logger.info(f"Wolf save: {len(extra)} variables read ({found['how']}, file version "
+                    f"0x{found['version']:02x}, {found['commons']} common events)")
+
+    def prepare_commons(self) -> None:
+        """Read the game's names for the common events' variables now (find_common_names keeps them): the one
+        slow part of show_commons, and one that touches nothing of this save - so it can be waited for on
+        another thread than the one that paints."""
+        if self._state and (self._where[0] or self._where[1]):
+            find_common_names(*self._where)
+
+    def common_room(self):
+        """How many common events keep something in their own variables ({"events": n}): what show_commons
+        would list. None when the save has no common events, or its variables were not reached."""
+        if not self._state or not self._state.get("common_own"):
+            return None
+        try:
+            from core.save_editor.crypt.wolf_state import common_events_set
+            return {"events": len(common_events_set(self.plain, self._state))}
+        except Exception:
+            return None
+
+    def show_commons(self, listed, keep=(), labels=()):
+        """List the common events' own variables, or stop listing them. *listed* is True to choose what is
+        worth a row (wolf_state.common_listing), the pairs an earlier reader of this save listed (so a second
+        reading lists exactly the same, whatever was edited since), or None for none. Listed either way: the
+        rows named by *labels*, and the values numbered in *keep* (an edit waiting on them, a value held).
+        Returns the pairs listed, None when there are none."""
+        from core.save_editor.crypt import wolf_state
+        state = self._state
+        if not state or not state.get("common_own"):
+            self._commons_listed = None
+            return None
+        also = [self._records[i]["pair"] for i in keep
+                if 0 <= i < len(self._records) and self._records[i].get("state") == "commons"]
+        also += [pair for pair in map(wolf_state.common_pair, labels) if pair is not None]
+        def names():
+            # (read once a game, and only when a row is about to be named or chosen by its name)
+            return find_common_names(*self._where) if (self._where[0] or self._where[1]) else None
+
+        if listed is True:
+            pairs = wolf_state.common_listing(self.plain, state, names(), also)
+        elif listed:
+            pairs = tuple(pair for pair in listed if wolf_state.common_valid(state, pair))
+        else:
+            pairs = tuple(sorted(pair for pair in set(also) if wolf_state.common_valid(state, pair)))
+        new = [pair for pair in pairs if pair not in self._commons_recs]
+        if new:
+            names = names()
+            taken = {rec["label"] for rec in self._records}
+            for rec in wolf_state.common_records(self.plain, self._state, self._encoding, new, names):
+                if rec["label"] in taken:
+                    rec["label"] += "  #var"
+                self._commons_recs[rec["pair"]] = rec
+                self._records.append(rec)
+        self._commons_listed = tuple(pair for pair in pairs if pair in self._commons_recs) or None
+        return self._commons_listed
+
+    def value_things(self) -> dict:
+        """{value number: what an event calls it} for the game's variables: ("variables", n) for the normal
+        variable n, ("spare", set, n) for one of a spare set, ("events", map, event, k) for a map event's own
+        variable k - the names core.engines.wolf_links gives what the game's events test and set."""
+        out = {}
+        for i, rec in enumerate(self._records):
+            state = rec.get("state")
+            if state == "variables":
+                out[i] = ("variables", rec["row"])
+            elif state == "spare":
+                out[i] = ("spare", rec["set"], rec["row"])
+            elif state == "events":
+                out[i] = ("events", rec["map"], rec["row"], rec["field"])
+        return out
+
     def values(self) -> list:
-        return [(i, rec["label"], rec["kind"], rec["value"])
-                for i, rec in enumerate(self._records)]
+        """(number, label, kind, value) of every value; the number is what set_value takes. The game's
+        variables and strings are listed first, then the database, the spare variables and the map events'."""
+        recs = self._records
+        front = [i for i, rec in enumerate(recs) if rec.get("state") in self._FRONT]
+        tables = [i for i, rec in enumerate(recs) if rec.get("state") is None]
+        if self._grown:                      # (rows added to a table are listed in it: by type, then by row)
+            tables.sort(key=lambda i: (recs[i]["type"], recs[i]["row"]))
+        rest = [i for i, rec in enumerate(recs) if rec.get("state") not in self._FRONT
+                and rec.get("state") not in (None, "commons")]
+        if self._commons_listed:
+            # (the common events' own variables last, when they are asked for: by event, then by variable)
+            shown = {id(self._commons_recs[pair]) for pair in self._commons_listed}
+            rest += sorted((i for i, rec in enumerate(recs) if id(rec) in shown),
+                           key=lambda i: recs[i]["pair"])
+        return [(i, recs[i]["label"], recs[i]["kind"], recs[i]["value"]) for i in front + tables + rest]
 
     def set_value(self, index: int, value) -> None:
         rec = self._records[index]
@@ -456,14 +1113,17 @@ class WolfValues:
         return encrypt(fix_checksum(out))
 
 
-def loads(raw: bytes, save_path=None, on_tick=None) -> WolfValues:
-    """Read a Wolf save, using anything the game beside it can tell us.
+def loads(raw: bytes, save_path=None, on_tick=None, game_dir=None) -> WolfValues:
+    """Read a Wolf save, using anything the game beside it - or, for a save kept elsewhere, the game at
+    *game_dir* - can tell us.
 
     *on_tick*, when given, lets a caller stop the (registry.py-registered
     ``expensive``) database scan early — see WolfValues.load's own
     docstring for why that matters.
     """
     save = WolfValues()
-    save.load(raw, find_project(save_path) if save_path else None,
+    save._where = (save_path, game_dir)
+    save._system = find_system(save_path, game_dir) if (save_path or game_dir) else None
+    save.load(raw, find_project(save_path, game_dir) if (save_path or game_dir) else None,
               on_tick=on_tick)
     return save

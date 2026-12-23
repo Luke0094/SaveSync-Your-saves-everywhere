@@ -423,28 +423,42 @@ class _ExeVersionMenuRow(QWidget):
         super().mouseReleaseEvent(event)
 
 
-class _PathGroupHeader(QFrame):
-    """The heading over the save FILES of one folder in "Your save folders" (see
-    AddGameDialog._regroup_paths): the folder, a tick that is the whole set's, the
-    folder's 📂, and ✕ for all its files. The files are rows of their own under it."""
+class _PathGroupBox(QFrame):
+    """The save FILES of one folder in "Your save folders" (see AddGameDialog._regroup_paths), shown as that
+    folder: one row like any save folder's - its tick, the path, size and count of what is backed up, 📂 and ✕ -
+    and under it "Show files", which opens the files, each a line with its own tick (a PathRow, kept whole: every
+    lookup by path still finds it). The tick is the whole set's: ticked while every file is, half-ticked while
+    only some are, and a click sets them all."""
     toggled_all = Signal(bool)
     remove_all = Signal()
 
     def __init__(self, folder: str, parent=None):
         super().__init__(parent)
-        self.setObjectName("path_group_hdr")
+        self.setObjectName("path_row")
+        self.setFrameShape(QFrame.Shape.NoFrame)
         self._folder = folder
-        line = QHBoxLayout(self)
-        line.setContentsMargins(10, 8, 10, 0)
+        self._expanded = False
+        from PySide6.QtWidgets import QToolButton
+        from ui.helpers import ElidedLabel
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(10, 8, 10, 8)
+        outer.setSpacing(4)
+        line = QHBoxLayout()
         line.setSpacing(8)
-        self.checkbox = ElidedCheckBox(f"\U0001f4c1 {folder}")
-        self.checkbox.setTooltipSuffix(t('add_game.file_group_tip'))
+        self.checkbox = QCheckBox()
         self.checkbox.setObjectName("path_row_cb")
+        self.checkbox.setToolTip(t('add_game.file_group_tip'))
         # (the state is set from the files' own ticks: a click sets them all, see _on_click)
         self.checkbox.clicked.connect(self._on_click)
-        line.addWidget(self.checkbox, 1)
+        line.addWidget(self.checkbox)
+        path_lbl = ElidedLabel(folder)
+        path_lbl.setObjectName("path_row_path")
+        path_lbl.setMinimumWidth(scaled(60, self))
+        line.addWidget(path_lbl, 1)
+        self._info_lbl = QLabel("...")
+        self._info_lbl.setObjectName("path_row_info")
+        line.addWidget(self._info_lbl)
         _btn = scaled(24, self, min_px=22)
-        from PySide6.QtWidgets import QToolButton
         open_btn = QToolButton()
         open_btn.setText("\U0001f4c2")
         open_btn.setToolTip(t('add_game.open_folder'))
@@ -457,24 +471,102 @@ class _PathGroupHeader(QFrame):
         self._rm_btn.setFixedSize(_btn, _btn)
         self._rm_btn.clicked.connect(self.remove_all.emit)
         line.addWidget(self._rm_btn)
+        self.setMinimumWidth(scaled(280, self, min_px=240))
+        outer.addLayout(line)
 
+        # "Show files", as under a save folder (ui.widgets.file_list_widget) - same names, so the same look.
+        toggle = QHBoxLayout()
+        toggle.setContentsMargins(20, 0, 0, 0)
+        toggle.setSpacing(6)
+        self._arrow = QLabel("\u25b6")
+        self._arrow.setObjectName("file_list_meta")
+        self._arrow.setFixedWidth(scaled(12, self))
+        self._toggle_btn = QPushButton(t("file_list.show_files"))
+        self._toggle_btn.setObjectName("file_list_toggle")
+        self._toggle_btn.setFlat(True)
+        self._toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._toggle_btn.clicked.connect(lambda: self.set_expanded(not self._expanded))
+        self._count_lbl = QLabel("")
+        self._count_lbl.setObjectName("file_list_hint")
+        toggle.addWidget(self._arrow)
+        toggle.addWidget(self._toggle_btn)
+        toggle.addWidget(self._count_lbl)
+        toggle.addStretch()
+        outer.addLayout(toggle)
+
+        self._body = QWidget()
+        self._body.setVisible(False)
+        self._body_layout = QVBoxLayout(self._body)
+        self._body_layout.setContentsMargins(20, 4, 0, 4)
+        self._body_layout.setSpacing(1)
+        outer.addWidget(self._body)
+
+    # ── its files ─────────────────────────────────────────────────────────
+    def members(self) -> list:
+        lay = self._body_layout
+        return [w for w in (lay.itemAt(i).widget() if lay.itemAt(i) else None for i in range(lay.count()))
+                if isinstance(w, PathRow)]
+
+    def set_members(self, rows: list) -> None:
+        """Hold exactly *rows*, in that order (a row is taken from wherever it was)."""
+        lay = self._body_layout
+        if self.members() == list(rows):
+            return
+        for r in rows:
+            old = r.parentWidget().layout() if r.parentWidget() is not None else None
+            if old is not None and old is not lay:
+                old.removeWidget(r)
+            lay.removeWidget(r)
+        for r in rows:
+            lay.addWidget(r)
+
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def set_expanded(self, on: bool) -> None:
+        self._expanded = bool(on)
+        self._body.setVisible(self._expanded)
+        self._arrow.setText("\u25bc" if self._expanded else "\u25b6")
+        self._toggle_btn.setText(t("file_list.hide_files") if self._expanded else t("file_list.show_files"))
+
+    # ── what it shows ─────────────────────────────────────────────────────
     def _on_click(self, _checked=False):
         # All of them ticked → all off; otherwise (none, or only some) → all on.
         on = self.checkbox.checkState() != Qt.CheckState.Unchecked
         self.toggled_all.emit(on)
 
-    def show_state(self, states: list) -> None:
+    def refresh(self) -> None:
+        """The tick, and the size and count of what a backup holds: the ticked files."""
+        rows = self.members()
+        states = [r.is_checked() for r in rows]
         self.checkbox.blockSignals(True)
-        if all(states):
+        if states and all(states):
+            self.checkbox.setTristate(False)
             self.checkbox.setCheckState(Qt.CheckState.Checked)
         elif any(states):
             self.checkbox.setTristate(True)
             self.checkbox.setCheckState(Qt.CheckState.PartiallyChecked)
         else:
-            self.checkbox.setCheckState(Qt.CheckState.Unchecked)
-        if all(states) or not any(states):
             self.checkbox.setTristate(False)
+            self.checkbox.setCheckState(Qt.CheckState.Unchecked)
         self.checkbox.blockSignals(False)
+        count, size = 0, 0
+        for r in rows:
+            if not r.is_checked():
+                continue
+            try:
+                size += os.path.getsize(r.get_path())
+                count += 1
+            except OSError:
+                continue
+        from core import fmt_size
+        word = t('file_list.files') if count != 1 else t('file_list.file')
+        if count:
+            self._info_lbl.setText(f"{fmt_size(size)}  \u2022  {count} {word}")
+            self._count_lbl.setText(f"({count} {word}, {fmt_size(size)})")
+        else:
+            self._info_lbl.setText(f"({t('common.empty')})")
+            self._count_lbl.setText(f"(0 {t('file_list.files')})")
 
     def set_read_only(self, on: bool) -> None:
         self.checkbox.setEnabled(not on)
@@ -483,6 +575,8 @@ class _PathGroupHeader(QFrame):
 
 class AddGameDialog(SearchFlowMixin, QDialog):
     game_added = Signal(object)   # GameEntry
+    # The Recommended tab's ranking, worked out off the GUI thread: (generation, key it was worked out for, ranked).
+    _recs_ready = Signal(int, object, object)
     # An edit changed what the game's backups are made of (save paths, ticked
     # folders or files, which install it points at): game id, what changed.
     # Emitted at the very end of the save, once the exclusions are on disk.
@@ -845,6 +939,8 @@ class AddGameDialog(SearchFlowMixin, QDialog):
             for p in paths:
                 self._populate_queue.append(
                     lambda path=p: self._add_path(path, detected=False))
+            if paths and not getattr(self, "_read_only", False):
+                self._populate_queue.append(self._add_new_save_set_files)
             self._populate_queue.append(lambda: self._populate_entry_media(entry))
             self._populate_queue.append(lambda: self._populate_entry_meta(entry))
         else:
@@ -924,6 +1020,11 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         if hasattr(self, "_paths_layout"):
             for row in self._path_rows():
                 row.set_read_only(True)
+            for box in getattr(self, "_path_group_boxes", {}).values():
+                try:
+                    box.set_read_only(True)
+                except RuntimeError:
+                    pass
 
 
     def _populate_entry_fields(self, entry: GameEntry):
@@ -2019,11 +2120,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         """
         from core import is_relative_to
         best, best_len = None, -1
-        for i in range(self._paths_layout.count()):
-            item = self._paths_layout.itemAt(i)
-            w = item.widget() if item else None
-            if not isinstance(w, PathRow):
-                continue
+        for w in self._path_rows():
             base = w.get_path()
             if not base or base == candidate:
                 continue
@@ -3051,11 +3148,22 @@ class AddGameDialog(SearchFlowMixin, QDialog):
     # is unticked is not tracked and is never carried.
 
     def _path_rows(self):
+        """Every save-path row, top to bottom - the files listed inside a folder's box (_PathGroupBox) included."""
         for i in range(self._paths_layout.count()):
             item = self._paths_layout.itemAt(i)
             w = item.widget() if item else None
             if isinstance(w, PathRow):
                 yield w
+            elif isinstance(w, _PathGroupBox):
+                yield from w.members()
+
+    @staticmethod
+    def _take_path_row(row) -> None:
+        """Take *row* out of the layout it sits in: the list's own, or its folder's box."""
+        holder = row.parentWidget()
+        lay = holder.layout() if holder is not None else None
+        if lay is not None:
+            lay.removeWidget(row)
 
     def _stage_switch_saves(self) -> None:
         """Settle what Save will do with the saves of each folder moved onto the version picked. A folder
@@ -3203,10 +3311,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         """Show *new* in the place of the row for *old*, keeping its ticked
         state. Not _remove_path: that records the path as one the person threw
         away, which it is not."""
-        row = next((w for i in range(self._paths_layout.count())
-                    if isinstance(w := (self._paths_layout.itemAt(i).widget()
-                                        if self._paths_layout.itemAt(i) else None), PathRow)
-                    and w._path == old), None)
+        row = next((w for w in self._path_rows() if w._path == old), None)
         if row is None:
             return
         checked, detected = row.is_checked(), bool(row.property("detected"))
@@ -3216,7 +3321,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         if version_folder_kept := bool(self._exe_versions):
             row.set_checked(False)
         else:
-            self._paths_layout.removeWidget(row)
+            self._take_path_row(row)
             row.deleteLater()
             if old in self._save_paths:
                 self._save_paths.remove(old)
@@ -3228,10 +3333,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
             new = listed
         else:
             self._add_path(new, detected=detected)
-        added = next((w for i in range(self._paths_layout.count())
-                      if isinstance(w := (self._paths_layout.itemAt(i).widget()
-                                          if self._paths_layout.itemAt(i) else None), PathRow)
-                      and w._path == new), None)
+        added = next((w for w in self._path_rows() if w._path == new), None)
         if added is not None and (not already or (version_folder_kept and checked)):
             added.set_checked(checked)
         # Where it started, whatever it went through on the way.
@@ -4305,6 +4407,11 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         self._recs_ranked = None        # (the key it was worked out for, every candidate best first)
         self._recs_seen: set = set()    # (rec_key of the ones shown in this window, so "Others" shows others)
         self._recs_shown: list = []
+        self._recs_gen = 0              # (the newest ranking asked for)
+        self._recs_cards_gen = 0        # (the newest set of cards being made)
+        self._recs_loading_key = None   # (the key a ranking is being worked out for, None when none is)
+        self._recs_pending = None       # (generation, the cards still to make)
+        self._recs_ready.connect(self._on_recs_ready)
 
     def _show_tab_of(self, widget):
         """Bring forward the tab holding *widget*, so a message about a field is never about a hidden one."""
@@ -4329,41 +4436,21 @@ class AddGameDialog(SearchFlowMixin, QDialog):
             tags=list(getattr(self, "_tags", None) or []),
             playtime_seconds=getattr(editing, "playtime_seconds", 0) or 0)
 
-    def _fill_recs_page(self, again: bool = False):
-        """Show the recommendations. Coming back to the tab keeps the ones shown, unless the name or the tags
-        changed since; *again* ("Others") draws a new set among the ones not shown yet."""
-        lay = getattr(self, "_recs_list_layout", None)
-        if lay is None:
-            return
-        from core.recommend import SHOWN_AT_ONCE, norm_tag, pick, rec_key, recommend
-        seed = self._recs_seed()
-        key = (norm_tag(seed.name), tuple(sorted(norm_tag(x) for x in seed.tags)))
-        if self._recs_ranked is None or self._recs_ranked[0] != key:
-            ranked = []
-            if seed.tags:
-                try:
-                    from core.library import get_library
-                    games = get_library().all_games()
-                    gone = []
-                    try:
-                        from core.archive_games import archived_games
-                        gone = [a.entry for a in archived_games() if getattr(a, "entry", None) is not None]
-                    except Exception as e:
-                        logger.debug(f"Recommendations: not installed games left out ({e})")
-                    ranked = recommend(seed, games, gone)
-                except Exception as e:
-                    logger.warning(f"Recommendations could not be worked out: {e}")
-            self._recs_ranked = (key, ranked)
-            self._recs_seen = set()
-            self._recs_shown = []
-            again = True
-        if not again:
-            return
-        ranked = self._recs_ranked[1]
-        if ranked and len(self._recs_seen) >= len(ranked):
-            self._recs_seen = set()       # (all of them shown: start over)
-        self._recs_shown = pick(ranked, SHOWN_AT_ONCE, avoid=self._recs_seen)
-        self._recs_seen |= {rec_key(r) for r in self._recs_shown}
+    # The tab is filled like the Reviews one, without holding the window: the ranking - every game of the library
+    # and every one not installed, read from its card on disk, scored against this game's tags - is worked out in
+    # a thread, and the cards (each decodes a cover) are made one per turn of the event loop, while the tab is in
+    # front. Done in one go on the click, the switch to the tab waited for all of it.
+
+    def _recs_tab_in_front(self) -> bool:
+        tabs = getattr(self, "_tabs", None)
+        try:
+            return tabs is not None and tabs.currentWidget() is self._tab_recs
+        except RuntimeError:
+            return False
+
+    def _clear_recs_list(self) -> None:
+        lay = self._recs_list_layout
+        self._recs_pending = None
         while lay.count():
             item = lay.takeAt(0)
             w = item.widget()
@@ -4371,21 +4458,120 @@ class AddGameDialog(SearchFlowMixin, QDialog):
                 w.hide()
                 w.setParent(None)          # (gone from the page now, not at the next turn of the event loop)
                 w.deleteLater()
+
+    def _recs_note(self, text: str) -> None:
+        note = QLabel(text)
+        note.setWordWrap(True)
+        note.setObjectName("form_field_lbl")
+        note.setMinimumWidth(scaled(360, self))
+        self._recs_list_layout.addWidget(note)
+
+    def _fill_recs_page(self, again: bool = False):
+        """Show the recommendations. Coming back to the tab keeps the ones shown, unless the name or the tags
+        changed since; *again* ("Others") draws a new set among the ones not shown yet."""
+        if getattr(self, "_recs_list_layout", None) is None:
+            return
+        from core.recommend import norm_tag
+        seed = self._recs_seed()
+        key = (norm_tag(seed.name), tuple(sorted(norm_tag(x) for x in seed.tags)))
+        if self._recs_ranked is None or self._recs_ranked[0] != key:
+            self._start_recs_ranking(seed, key)
+            return
+        if again:
+            self._draw_recs()
+        elif self._recs_pending:
+            # (cards left to make when the tab was left: carried on now that it is back in front)
+            QTimer.singleShot(0, lambda g=self._recs_pending[0]: self._build_rec_cards(g))
+
+    def _start_recs_ranking(self, seed, key) -> None:
+        """Work the ranking out for *key* in a thread; _on_recs_ready takes it from there."""
+        if self._recs_loading_key == key:
+            return                              # (being worked out already)
+        self._recs_gen += 1
+        gen = self._recs_gen
+        self._recs_loading_key = key
+        self._clear_recs_list()
+        self._recs_more_btn.setVisible(False)
+        self._recs_count_lbl.setText("")
+        if not seed.tags:
+            self._on_recs_ready(gen, key, [])   # (nothing to rank against)
+            return
+        self._recs_note(t("common.please_wait"))
+
+        def _work():
+            ranked = []
+            try:
+                from core.library import get_library
+                from core.recommend import recommend
+                games = get_library().all_games()
+                gone = []
+                try:
+                    from core.archive_games import archived_games
+                    gone = [a.entry for a in archived_games() if getattr(a, "entry", None) is not None]
+                except Exception as e:
+                    logger.debug(f"Recommendations: not installed games left out ({e})")
+                ranked = recommend(seed, games, gone)
+            except Exception as e:
+                logger.warning(f"Recommendations could not be worked out: {e}")
+            try:
+                self._recs_ready.emit(gen, key, ranked)
+            except RuntimeError:
+                pass                            # (the window went meanwhile)
+
+        threading.Thread(target=_work, daemon=True, name="recommendations").start()
+
+    def _on_recs_ready(self, gen: int, key, ranked) -> None:
+        if gen != self._recs_gen:
+            return                              # (the name or the tags changed since: a newer one is on its way)
+        self._recs_loading_key = None
+        self._recs_ranked = (key, list(ranked or []))
+        self._recs_seen = set()
+        self._recs_shown = []
+        try:
+            self._draw_recs()
+        except RuntimeError:
+            pass
+
+    def _draw_recs(self) -> None:
+        """Draw a set among the ranked ones not shown yet, and start making its cards."""
+        from core.recommend import SHOWN_AT_ONCE, pick, rec_key
+        ranked = self._recs_ranked[1]
+        if ranked and len(self._recs_seen) >= len(ranked):
+            self._recs_seen = set()       # (all of them shown: start over)
+        self._recs_shown = pick(ranked, SHOWN_AT_ONCE, avoid=self._recs_seen)
+        self._recs_seen |= {rec_key(r) for r in self._recs_shown}
+        self._clear_recs_list()
         self._recs_more_btn.setVisible(len(ranked) > SHOWN_AT_ONCE)
         self._recs_count_lbl.setText(t("add_game.recs_count", shown=len(self._recs_shown), total=len(ranked))
                                      if len(ranked) > SHOWN_AT_ONCE else "")
         if not ranked:
-            empty = QLabel(t("add_game.recs_need_tags") if not seed.tags else t("add_game.recs_none"))
-            empty.setWordWrap(True)
-            empty.setMinimumWidth(scaled(360, self))
-            lay.addWidget(empty)
+            has_tags = bool(getattr(self, "_tags", None))
+            self._recs_note(t("add_game.recs_none") if has_tags else t("add_game.recs_need_tags"))
+            return
+        self._recs_cards_gen += 1
+        self._recs_pending = (self._recs_cards_gen, list(self._recs_shown))
+        self._recs_scroll.verticalScrollBar().setValue(0)
+        self._build_rec_cards(self._recs_cards_gen)
+
+    def _build_rec_cards(self, gen: int) -> None:
+        """The next card of the set being shown (generation *gen*: a newer set drops what is left of this one).
+        Only while the tab is in front - _fill_recs_page carries on when it comes back."""
+        pending = self._recs_pending
+        if not pending or pending[0] != gen or not self._recs_tab_in_front():
             return
         from ui.widgets.rec_cards import RecCard
-        for r in self._recs_shown:
-            card = RecCard(r)
+        try:
+            rec, rest = pending[1][0], pending[1][1:]
+            self._recs_pending = (gen, rest) if rest else None
+            card = RecCard(rec)
             card.opened.connect(self._open_rec_overview)
-            lay.addWidget(card)
-        self._recs_scroll.verticalScrollBar().setValue(0)
+            self._recs_list_layout.addWidget(card)
+        except RuntimeError:
+            return                              # (the window went meanwhile)
+        except Exception as e:
+            logger.debug(f"Recommended: a card could not be made ({e})")
+        if rest:
+            QTimer.singleShot(0, lambda g=gen: self._build_rec_cards(g))
 
     def _open_rec_overview(self, rec):
         """A recommended game's overview, over this window: closing it comes back to the cards as they were."""
@@ -4960,14 +5146,14 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         # Recompute net sizes for all rows (exclude child-paths from parent sizes)
         self._refresh_path_sizes()
 
-    # ── Save files of one folder, under one heading ──────────────────────
+    # ── Save files of one folder, shown as that folder ───────────────────
     #
     # A game that keeps its saves as loose files beside its program (Save04.rvdata2, Save05.rvdata2...) has one
-    # row per FILE: shown one after the other they read as the same install-folder path over and over. The files
-    # of one folder go under one heading (_PathGroupHeader), indented and named by file name. They stay rows of
-    # their own - every lookup by path still finds them, each can still be removed, and each is ticked on its own
-    # like any other save folder (unticking Save04 leaves Save05 backed up). Only a click on the heading's own tick
-    # selects or clears them all; the heading shows whether all, some or none are ticked.
+    # save path per FILE - its folder is the install folder, which is not backed up. Listed one row each they read
+    # as the same path over and over, every one counting "1 file". The files of one folder are shown as ONE row,
+    # laid out like any save folder's (_PathGroupBox): the folder, the size and count of the files backed up,
+    # "Show files" to see them and tick them one by one. They stay PathRows (every lookup by path still finds
+    # them, each can still be removed or left out on its own); the row's tick is the whole set's.
 
     @staticmethod
     def _path_group_key(row):
@@ -4985,71 +5171,114 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         section = "dup" if row.property("duplicate") else ("det" if row.property("detected") else "own")
         return section, os.path.normcase(str(Path(path).parent))
 
+    @staticmethod
+    def _natural_name_key(row):
+        """Save2 before Save10: the digits of a file name compared as numbers."""
+        import re as _re
+        name = Path(row._path).name.lower()
+        return [int(part) if part.isdigit() else part for part in _re.split(r'(\d+)', name)]
+
     def _regroup_paths(self) -> None:
-        """Put the heading over every folder with two or more save files on the list, keep their rows together
-        right under it, and take away the headings no folder needs any more."""
+        """Give every folder with two or more save files on the list its one row (_PathGroupBox) holding them,
+        where the first of them stood, and take apart the ones no folder needs any more."""
         lay = self._paths_layout
-        headers = getattr(self, "_path_group_headers", None)
-        if headers is None:
-            headers = self._path_group_headers = {}
-        rows = [w for w in (lay.itemAt(i).widget() if lay.itemAt(i) else None for i in range(lay.count()))
-                if isinstance(w, PathRow)]
+        boxes = getattr(self, "_path_group_boxes", None)
+        if boxes is None:
+            boxes = self._path_group_boxes = {}
+        rows = list(self._path_rows())
         groups: dict = {}
         for r in rows:
             key = self._path_group_key(r)
-            r.setProperty("file_group", None)
             if key is not None:
                 groups.setdefault(key, []).append(r)
         groups = {k: v for k, v in groups.items() if len(v) >= 2}
-        for key in [k for k in headers if k not in groups]:
-            hdr = headers.pop(key)
-            lay.removeWidget(hdr)
-            hdr.deleteLater()
-        indent = scaled(26, self)
+        grouped = {id(r): k for k, members in groups.items() for r in members}
+
+        # Rows that left their folder's row (the box is going, or the file is no longer one) go back on the
+        # list, where the box stands.
+        for key, box in list(boxes.items()):
+            at = lay.indexOf(box)
+            leaving = [m for m in box.members() if grouped.get(id(m)) != key]
+            for m in leaving:
+                self._take_path_row(m)
+                m.setProperty("file_group", None)
+                m.set_grouped(False)
+                at += 1
+                lay.insertWidget(at, m)
+            if key not in groups:
+                boxes.pop(key)
+                lay.removeWidget(box)
+                box.deleteLater()
+
         read_only = getattr(self, "_read_only", False)
         for key, members in groups.items():
-            hdr = headers.get(key)
-            if hdr is None:
-                hdr = _PathGroupHeader(str(Path(members[0]._path).parent))
-                hdr.toggled_all.connect(lambda on, k=key: self._set_group_checked(k, on))
-                hdr.remove_all.connect(lambda k=key: self._remove_group(k))
-                headers[key] = hdr
-            hdr.set_read_only(read_only)
-            # The heading right above the first file, the other files straight after it, in their order.
-            lay.removeWidget(hdr)
-            at = lay.indexOf(members[0])
-            lay.insertWidget(at, hdr)
-            for m in members[1:]:
-                lay.removeWidget(m)
-                at = lay.indexOf(members[members.index(m) - 1]) + 1
-                lay.insertWidget(at, m)
+            members = sorted(members, key=self._natural_name_key)
+            box = boxes.get(key)
+            if box is None:
+                box = _PathGroupBox(str(Path(members[0]._path).parent))
+                box.toggled_all.connect(lambda on, k=key: self._set_group_checked(k, on))
+                box.remove_all.connect(lambda k=key: self._remove_group(k))
+                boxes[key] = box
+                # Where the first of its files on the list stands.
+                first = next((m for m in members if lay.indexOf(m) >= 0), None)
+                lay.insertWidget(lay.indexOf(first) if first is not None else max(0, lay.count() - 1), box)
+                # (some files ticked and some not is worth seeing at once)
+                states = [m.is_checked() for m in members]
+                box.set_expanded(any(states) and not all(states))
+            box.set_read_only(read_only)
             for m in members:
                 m.setProperty("file_group", key)
-                m.set_grouped(True, indent)
-            hdr.show_state([m.is_checked() for m in members])
-        for r in rows:
-            if r.property("file_group") is None and r.is_grouped():
-                r.set_grouped(False)
+            box.set_members(members)
+            for m in members:
+                m.set_grouped(True)
+            box.refresh()
+
+    def _add_new_save_set_files(self) -> None:
+        """Put on the list the files of the numbered save sets it already holds that are not on it yet - the
+        game tracks Save04-06.rvdata2, and Save01, Save02 or a slot first used yesterday are the same set (see
+        core.save_detector.new_save_set_files; the next backup adds them all the same). Not the ones trashed,
+        here or before. A file joins ticked, unless every file of its set on the list is unticked."""
+        try:
+            from core.save_detector import new_save_set_files, save_set_siblings, path_identity
+            gid = self._editing_entry.id if self._editing_entry else ""
+            new = new_save_set_files(gid, list(self._save_paths), extra_skip=self._pending_removed_paths())
+        except Exception:
+            logger.debug("Could not complete the save sets on the list", exc_info=True)
+            return
+        if not new:
+            return
+        ticked = {path_identity(r.get_path()): r.is_checked() for r in self._path_rows()}
+        for p in new:
+            try:
+                mates = [ticked[k] for k in (path_identity(m) for m in save_set_siblings(p)) if k in ticked]
+            except Exception:
+                mates = []
+            self._add_path(p)
+            if mates and not any(mates):
+                row = next((w for w in self._path_rows() if w._path == p), None)
+                if row is not None:
+                    row.set_checked(False)
 
     def _group_rows(self, key) -> list:
-        lay = self._paths_layout
-        return [w for w in (lay.itemAt(i).widget() if lay.itemAt(i) else None for i in range(lay.count()))
-                if isinstance(w, PathRow) and w.property("file_group") == key]
+        box = getattr(self, "_path_group_boxes", {}).get(key)
+        return box.members() if box is not None else []
 
     def _set_group_checked(self, key, on: bool) -> None:
+        if getattr(self, "_read_only", False):
+            return
         for r in self._group_rows(key):
             if r.is_checked() != on:
                 r.set_checked(on)
-        hdr = getattr(self, "_path_group_headers", {}).get(key)
-        if hdr is not None:
-            hdr.show_state([on])
+        box = getattr(self, "_path_group_boxes", {}).get(key)
+        if box is not None:
+            box.refresh()
 
     def _sync_group_header(self, row) -> None:
         key = row.property("file_group")
-        hdr = getattr(self, "_path_group_headers", {}).get(key) if key is not None else None
-        if hdr is not None:
+        box = getattr(self, "_path_group_boxes", {}).get(key) if key is not None else None
+        if box is not None:
             try:
-                hdr.show_state([r.is_checked() for r in self._group_rows(key)])
+                box.refresh()
             except RuntimeError:
                 pass
 
@@ -5062,11 +5291,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
     def _refresh_path_sizes(self):
         """Update size labels for all PathRows, excluding files in child paths."""
         all_paths = list(self._save_paths)
-        for i in range(self._paths_layout.count()):
-            item = self._paths_layout.itemAt(i)
-            w = item.widget() if item else None
-            if not isinstance(w, PathRow):
-                continue
+        for w in self._path_rows():
             parent_path = Path(w._path)
             # Find sibling paths that are strict sub-paths of this one
             excluded = set()
@@ -5093,11 +5318,9 @@ class AddGameDialog(SearchFlowMixin, QDialog):
             self._removed_paths.append(path_str)
         self._refresh_ignored_paths_count()
         # Find and remove the PathRow widget
-        for i in range(self._paths_layout.count()):
-            item = self._paths_layout.itemAt(i)
-            w = item.widget() if item else None
-            if isinstance(w, PathRow) and w._path == path_str:
-                self._paths_layout.removeWidget(w)
+        for w in list(self._path_rows()):
+            if w._path == path_str:
+                self._take_path_row(w)
                 w.deleteLater()
                 break
         self._regroup_paths()
@@ -5108,8 +5331,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
     def _refresh_path_sections(self) -> None:
         """Show the section markers the rows on screen call for: the separator only between your own folders and
         what was found, the "detected" heading only above detected rows, the "duplicate" heading only above copies."""
-        rows = [w for w in (self._paths_layout.itemAt(i).widget() if self._paths_layout.itemAt(i) else None
-                            for i in range(self._paths_layout.count())) if isinstance(w, PathRow)]
+        rows = list(self._path_rows())
         has_manual = any(not r.property("detected") for r in rows)
         has_detected = any(r.property("detected") and not r.property("duplicate") for r in rows)
         has_dup = any(r.property("duplicate") for r in rows)
@@ -5259,10 +5481,8 @@ class AddGameDialog(SearchFlowMixin, QDialog):
     def _auto_select_detected_paths(self):
         """Auto-select paths that were found via live tracking since they're 100% accurate"""
         # Auto-check all detected paths since they're 100% accurate via live tracking
-        for i in range(self._paths_layout.count()):
-            item = self._paths_layout.itemAt(i)
-            widget = item.widget() if item else None
-            if isinstance(widget, PathRow) and widget.property("detected") and not widget.property("duplicate"):
+        for widget in self._path_rows():
+            if widget.property("detected") and not widget.property("duplicate"):
                 # This is a detected path - check it (should already be checked by default)
                 widget.set_checked(True)
                 logger.info(f"Auto-selected live tracking path: {widget.get_path()}")
@@ -5299,11 +5519,7 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         from core.config_manager import get_config as _gc
         _cfg = _gc()
         excluded_files: dict[str, list[str]] = {}
-        for i in range(self._paths_layout.count()):
-            item = self._paths_layout.itemAt(i)
-            w = item.widget() if item else None
-            if not isinstance(w, PathRow):
-                continue
+        for w in self._path_rows():
             exc = w.file_list.get_excluded_files() if w.file_list else set()
             if exc:
                 excluded_files[w._path] = sorted(exc)
@@ -5649,14 +5865,11 @@ class AddGameDialog(SearchFlowMixin, QDialog):
         """
         all_paths: list[str] = []
         excluded: list[str] = []
-        for i in range(self._paths_layout.count()):
-            item = self._paths_layout.itemAt(i)
-            widget = item.widget() if item else None
-            if isinstance(widget, PathRow):
-                p = widget.get_path()
-                all_paths.append(p)
-                if not widget.is_checked():
-                    excluded.append(p)
+        for widget in self._path_rows():
+            p = widget.get_path()
+            all_paths.append(p)
+            if not widget.is_checked():
+                excluded.append(p)
         return all_paths, excluded
 
     def _persist_removed_paths(self, game_id: str, final_paths: list[str]):

@@ -17,6 +17,7 @@ Nothing here guesses. A candidate password is accepted only when it actually
 decrypts the save to JSON, so a wrong string simply fails instead of quietly
 producing rubbish.
 """
+import re
 import hashlib
 import logging
 import struct
@@ -135,6 +136,159 @@ def encrypt(plain: bytes, password: str, iv: bytes) -> bytes:
     pad = 16 - (len(plain) % 16)
     enc = _cipher(password, iv).encryptor()
     return iv + enc.update(plain + bytes([pad]) * pad) + enc.finalize()
+
+
+# ── Easy Save's own JSON ──────────────────────────────────────────────────────────────────────────────────────
+#
+# Easy Save writes two things no JSON reader accepts, and reads them back itself:
+#
+#   a dictionary whose keys are not texts, keys bare:     "things" : {0:{...},1:{...}}
+#   a boxed value right after its type, nothing between:  {"__type" : "string""some text"}
+#
+# Both are made strict for reading - the bare key quoted behind a mark, the boxed value given a marked name -
+# and put back as they were for writing, so the game finds its file in its own dialect. The marks are two
+# characters of Unicode's private area: a file that already holds one is left alone.
+BARE_KEY = "\ue000"
+BOXED_VALUE = "value\ue001"
+_BARE_TOKEN = re.compile(r"[-+.\w]{1,64}$")
+
+
+def to_strict(text: str) -> "str | None":
+    """*text* in strict JSON when it is Easy Save's dialect (see above); None when it has nothing of it, or does
+    not read as it either."""
+    if BARE_KEY in text or BOXED_VALUE[-1] in text:
+        return None
+    out = []
+    stack = []                 # "{" or "[" per open container
+    state = "value"            # what is expected next: key | colon | value | after
+    changed = False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r\n":
+            out.append(ch)
+            i += 1
+            continue
+        if state == "key":
+            if ch == "}":
+                stack.pop()
+                out.append(ch)
+                i += 1
+                state = "after"
+            elif ch == '"':
+                end = _string_end(text, i)
+                if end < 0:
+                    return None
+                out.append(text[i:end])
+                i = end
+                state = "colon"
+            else:
+                end = text.find(":", i)
+                token = text[i:end].strip() if end > 0 else ""
+                if not _BARE_TOKEN.match(token):
+                    return None
+                out.append(json_text(BARE_KEY + token))
+                i = end
+                state = "colon"
+                changed = True
+        elif state == "colon":
+            if ch != ":":
+                return None
+            out.append(ch)
+            i += 1
+            state = "value"
+        elif state == "after":
+            if ch == ",":
+                out.append(ch)
+                i += 1
+                state = "key" if stack and stack[-1] == "{" else "value"
+            elif ch in "}]":
+                if not stack or (ch == "}") != (stack[-1] == "{"):
+                    return None
+                stack.pop()
+                out.append(ch)
+                i += 1
+            elif stack and stack[-1] == "{":
+                # (a second value straight after the first: the boxed one)
+                out.append("," + json_text(BOXED_VALUE) + " : ")
+                state = "value"
+                changed = True
+            else:
+                return None
+        else:                                              # a value
+            if ch == "{":
+                stack.append(ch)
+                out.append(ch)
+                i += 1
+                state = "key"
+            elif ch == "[":
+                stack.append(ch)
+                out.append(ch)
+                i += 1
+                state = "value"
+            elif ch == "]" and stack and stack[-1] == "[":   # (an empty array)
+                stack.pop()
+                out.append(ch)
+                i += 1
+                state = "after"
+            elif ch == '"':
+                end = _string_end(text, i)
+                if end < 0:
+                    return None
+                out.append(text[i:end])
+                i = end
+                state = "after"
+            else:
+                end = i
+                while end < n and text[end] not in ",}] \t\r\n":
+                    end += 1
+                if end == i:
+                    return None
+                out.append(text[i:end])
+                i = end
+                state = "after"
+    if stack or not changed:
+        return None
+    return "".join(out)
+
+
+def _string_end(text: str, start: int) -> int:
+    """Where the string that opens at *start* ends (past its closing quote), or -1."""
+    i = start + 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == '"':
+            return i + 1
+        i += 1
+    return -1
+
+
+def json_text(value: str) -> str:
+    import json
+    return json.dumps(value, ensure_ascii=False)
+
+
+_BARE_KEY_OUT = re.compile('"' + BARE_KEY + r'([^"\\]*)" : ')
+_BOXED_OUT = re.compile(r',\s*"' + BOXED_VALUE + '" : ')
+
+
+def from_strict(text: str) -> str:
+    """What dumps wrote for a file read through to_strict, in Easy Save's dialect again."""
+    return _BOXED_OUT.sub("", _BARE_KEY_OUT.sub(lambda m: m.group(1) + ":", text))
+
+
+_BARE_KEY_EXACT = re.compile('"' + BARE_KEY + r'([-+.\w]{1,64})"')
+_BOXED_EXACT = "," + json_text(BOXED_VALUE) + " : "
+
+
+def undo_strict(text: str) -> str:
+    """The exact text to_strict was given, from what it answered (and nothing else: see from_strict for a text
+    that was written anew)."""
+    return _BARE_KEY_EXACT.sub(lambda m: m.group(1), text.replace(_BOXED_EXACT, ""))
 
 
 def dumps(data) -> bytes:

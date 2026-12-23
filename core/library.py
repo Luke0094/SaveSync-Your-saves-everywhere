@@ -1601,6 +1601,55 @@ class LibraryManager(QObject):
         self.game_updated.emit(copy.deepcopy(snapshot))
         return snapshot
 
+    def adopt_save_set_files(self, game_id: str) -> list[str]:
+        """Add to a game's save paths the files of the numbered save sets it already tracks that are not listed
+        yet (the game tracks Save04.rvdata2 and Save05.rvdata2: Save01, Save02 and the Save07 written today are
+        the same set) and return them. A save FOLDER takes a new file by itself; a set of loose files beside the
+        program is listed file by file and has to be told. Never added: what the user trashed or unticked for
+        this game (see core.save_detector.new_save_set_files). A new file of a set whose listed files are all
+        unticked joins it unticked."""
+        entry = self.get_by_id(game_id)
+        if entry is None or not entry.save_paths:
+            return []
+        try:
+            from core.save_detector import new_save_set_files, path_identity, save_set_siblings
+            new = new_save_set_files(game_id, list(entry.save_paths))
+        except Exception:
+            logger.debug("Could not complete the save sets of %s", game_id, exc_info=True)
+            return []
+        if not new:
+            return []
+        excluded_keys = {path_identity(p) for p in (entry.excluded_save_paths or []) if p}
+        listed_keys = {path_identity(p) for p in entry.save_paths if p}
+        join_unticked = []
+        for p in new:
+            try:
+                mates = [m for m in save_set_siblings(p) if path_identity(m) in listed_keys]
+            except Exception:
+                mates = []
+            if mates and all(path_identity(m) in excluded_keys for m in mates):
+                join_unticked.append(p)
+        with self._lock:
+            live = self._games.get(game_id)
+            if live is None:
+                return []
+            have = {path_identity(p) for p in (live.save_paths or []) if p}
+            added = [p for p in new if path_identity(p) not in have]
+            if not added:
+                return []
+            live.save_paths = list(live.save_paths or []) + added
+            unticked = [p for p in join_unticked if p in added]
+            if unticked:
+                live.excluded_save_paths = list(live.excluded_save_paths or []) + unticked
+            snapshot = copy.deepcopy(live)
+            in_bulk = self._bulk_depth > 0
+        logger.info("%s: %d file(s) of a save set already tracked joined its save paths: %s",
+                    snapshot.name, len(added), ", ".join(Path(p).name for p in added))
+        if not in_bulk:
+            self._schedule_save()
+            self.game_updated.emit(copy.deepcopy(snapshot))
+        return added
+
     def update_game_fields(self, game_id: str, **fields) -> Optional[GameEntry]:
         """Atomically update specific fields on a game entry.
 

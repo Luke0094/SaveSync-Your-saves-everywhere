@@ -789,46 +789,8 @@ def _physical_cpu_count() -> int:
     return os.cpu_count() or 1
 
 
-class CancelToken:
-    """Lets a caller stop an in-progress search RIGHT NOW, from any thread —
-    not just at its next scheduled check.
-
-    *progress* returning False is the normal way to ask a search to stop,
-    but it is only ever consulted between rounds: a Pool that is midway
-    through handing a round's tasks to its workers does not notice that
-    flag until every one of them returns, which on a slow chunk can be a
-    long wait in its own right — long enough that a person clicking Cancel
-    sees nothing happen for a while, or (worse) sees the dialog close while
-    the search silently keeps running and burning every core in the
-    background. Calling ``cancel()`` here instead terminates the Pool
-    directly, which unblocks that wait immediately: multiprocessing.Pool's
-    own methods are safe to call from a different thread than the one
-    running the search, which is exactly the situation a UI Cancel button
-    is in.
-
-    Optional everywhere it is accepted (``find_seed``, ``crypt.wolf_lz4``'s
-    ``loads``/``WolfLZ4Values.load``, ``WolfLZ4Format``) — nothing changes
-    for a caller that never creates one.
-    """
-
-    def __init__(self):
-        self._pool = None
-        self.cancelled = False
-
-    def _register(self, pool) -> None:
-        self._pool = pool
-
-    def _unregister(self) -> None:
-        self._pool = None
-
-    def cancel(self) -> None:
-        self.cancelled = True
-        pool = self._pool
-        if pool is not None:
-            try:
-                pool.terminate()
-            except Exception:
-                pass
+# (in a module of its own, so that making one does not load numpy and numba: see core.engines.cancel_token)
+from core.engines.cancel_token import CancelToken  # noqa: E402,F401
 
 
 def find_seed(data: bytes, progress=None, workers: int = 0, cancel_token=None,

@@ -609,11 +609,21 @@ class LibraryPage(PageScrollMixin, QWidget, ThemedMixin):
         # would otherwise be destroyed with it on every rebuild.
         if getattr(self, "_page_size_combo", None) is not None:
             self._page_size_combo.setParent(self)
-        # Remove all existing widgets
+        # Remove all existing widgets. Hidden first: deleteLater leaves a card on screen, taking the pointer's
+        # and the painter's events, until the event loop gets to it - and it is then, from inside Qt with no
+        # Python frame above, that the card and the labels on it are told they are going (hide, leave...). Hidden
+        # here, all of that happens now, while every one of them is whole, and the deferred delete finds a card
+        # with nothing left to say. (Switching between Installed and Not installed rebuilds the whole page; the
+        # crash log of one such switch ends in an event of a card's label - see MarqueeLabel.show_if_wanted.)
         while self._layout.count():
             item = self._layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+            w = item.widget()
+            if w:
+                try:
+                    w.hide()
+                except RuntimeError:
+                    pass
+                w.deleteLater()
 
         self._cards.clear()
         lib = get_library()

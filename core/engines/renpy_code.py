@@ -4,10 +4,10 @@ ships. Many ship only the compiled .rpyc: then there is nothing to read, and not
 
 Two things, both by plain pattern over the text - nothing is imported or run:
 
-  derived   a variable the game BUILDS from another, every time it needs it: ``inv_dict = {item[0].id: item[1]
+  derived   a variable the game BUILDS from another, every time it needs it: ``counts = {item[0].id: item[1]
             for item in inventory}`` (rebuilt when cooking). Editing it changes nothing lasting - the next build
             undoes it - and adding to it adds nothing: what the game keeps is the list it is built from.
-  reads     the keys the code asks a table for: ``inv_dict.get('c07', 0)``, ``'c09' in want_list``,
+  reads     the keys the code asks a table for: ``counts.get('a07', 0)``, ``'a09' in wanted``,
             ``flags["met_anna"]``.
 """
 import logging
@@ -127,7 +127,7 @@ def read_code_cached(game_dir: str) -> dict:
 
 
 def facts_for(label: str, code: dict) -> list:
-    """What the game's code says about the value *label* (``store.inv_dict.c28``): [{"rel": "derived" | "reads",
+    """What the game's code says about the value *label* (``store.counts.a12``): [{"rel": "derived" | "reads",
     "var", "from", "key", "where"}]."""
     if not code or not label.startswith("store."):
         return []

@@ -63,8 +63,12 @@ class SaveHold(QObject):
     failed = Signal(str)
     stopped = Signal()
 
-    def __init__(self, path, values: dict, parent=None):
+    def __init__(self, path, values: dict, parent=None, game_dir=None, engine: str = ""):
         """*values* maps a field LABEL to the value it must keep.
+
+        *game_dir* and *engine* are what the save was opened with (open_save): every round opens it again,
+        and a save that needs them to be read at all - a Wolf RPG save, an Easy Save file whose password is
+        in the game - is read with them again.
 
         By label, never by position. A field's path is where it sits in the
         decoded file — index 3 of this array, ivar 5 of that object — and the
@@ -76,6 +80,8 @@ class SaveHold(QObject):
         """
         super().__init__(parent)
         self._path = Path(path)
+        self._game_dir = game_dir
+        self._engine = engine or ""
         self._values = dict(values)
         self._own_digest = b""       # what WE last wrote, so we ignore it
         self._last_stamp = _stamp(self._path)
@@ -162,7 +168,7 @@ class SaveHold(QObject):
         from .save_editor import open_save, SaveEditorError
 
         try:
-            doc = open_save(self._path)
+            doc = open_save(self._path, game_dir=self._game_dir, engine=self._engine)
         except SaveEditorError as e:
             # Most likely the game is still writing: at this cadence a file
             # can look settled between two stages of one save. Retry quietly,
@@ -193,6 +199,17 @@ class SaveHold(QObject):
         by_label = {}
         for f in doc.fields:
             by_label.setdefault(f.label, []).append(f)
+        missing = [label for label in self._values if label not in by_label]
+        if missing and doc.more_values() is not None:
+            # A held value the save lists only when asked (a Wolf RPG common event's own variable): ask for
+            # those rows, by their names, and for no other.
+            try:
+                doc.show_more(False, labels=missing)
+            except Exception as e:
+                logger.debug(f"Hold could not list the extra values of {self._path.name}: {e}")
+            by_label = {}
+            for f in doc.fields:
+                by_label.setdefault(f.label, []).append(f)
         drifted = {}
         for label, wanted in self._values.items():
             hits = by_label.get(label, [])

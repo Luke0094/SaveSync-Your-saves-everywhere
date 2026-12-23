@@ -31,6 +31,10 @@ class LcfFormat(_Format):
         except LcfError as e:
             raise SaveEditorError(str(e)) from e
 
+    def party(self) -> list:
+        """The ids of the actors in the party, in its order."""
+        return self._save.party()
+
     # The party's items ("items.<id>": how many): one more kind, by its id - liblcf keeps them as three lists side
     # by side (ids, counts, uses) and how many there are, which core.engines.lcf.LsdSave.add_item keeps in step.
     # The table is ("items", <its chunk>): what an item's own path, ("items", <chunk>, <id>), is inside.

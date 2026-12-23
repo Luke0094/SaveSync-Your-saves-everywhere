@@ -94,9 +94,17 @@ class PathRow(QFrame):
             except RuntimeError:
                 pass
         info_lbl = self._info_lbl
+        _grouped = getattr(self, "_grouped", False)
 
         def _compute():
-            text = _fmt_size_and_count(_path, _excl if _excl else None, _game_id, _unticked)
+            if _grouped:
+                # One file of a set listed under its folder: its size alone - the count is the folder's.
+                try:
+                    text = f"({_fmt_size(Path(_path).stat().st_size)})"
+                except OSError:
+                    text = f"({t('file_list.not_found')})"
+            else:
+                text = _fmt_size_and_count(_path, _excl if _excl else None, _game_id, _unticked)
             try:
                 from PySide6.QtCore import QMetaObject, Qt as QtConst, Q_ARG
                 QMetaObject.invokeMethod(
@@ -282,14 +290,20 @@ class PathRow(QFrame):
                 pass
 
     def set_grouped(self, on: bool, indent: int = 0) -> None:
-        """A save FILE shown under its folder's heading (see AddGameDialog._regroup_paths): indented, and named
-        by its file name alone - the folder is on the heading - with the whole path on hover. Off: as built."""
-        if on == self._grouped and (not on or self._outer.contentsMargins().left() == 10 + indent):
+        """A save FILE listed inside its folder's row (see AddGameDialog._regroup_paths): one line of that row's
+        file list - its file name, its size, its own tick and ✕ - with no frame, count or file browser of its own:
+        those are the folder's. The whole path on hover. Off: a row as built."""
+        on = bool(on)
+        if on == self._grouped:
             return
-        self._grouped = bool(on)
+        self._grouped = on
         m = self._outer.contentsMargins()
-        self._outer.setContentsMargins(10 + (indent if on else 0), m.top(), m.right(), m.bottom())
-        text = f"\U0001f4c4 {Path(self._path).name}" if on else self._path_disp
+        self._outer.setContentsMargins(indent if on else 10, 1 if on else 8, 0 if on else 10, 1 if on else 8)
+        # (the frame and background are the style sheet's, by name: a line of a list has neither)
+        self.setObjectName("path_row_file" if on else "path_row")
+        self.style().unpolish(self)
+        self.style().polish(self)
+        text = Path(self._path).name if on else self._path_disp
         lbl = self._path_lbl
         if hasattr(lbl, "setFullText"):
             lbl.setFullText(text)
@@ -297,6 +311,12 @@ class PathRow(QFrame):
             lbl.setText(text)
         # (the label shows no tip of its own unless it is cut short: the row's comes up instead)
         self.setToolTip(self._path if on else "")
+        if self.file_list is not None:
+            try:
+                self.file_list.setVisible(not on)
+            except RuntimeError:
+                pass
+        self._refresh_size()
 
     def is_grouped(self) -> bool:
         return self._grouped

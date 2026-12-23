@@ -10,9 +10,13 @@ at all.
 
 What is decoded: the property list, and the scalar values inside it —
 integers, floats, booleans, strings. Everything else (structs, arrays, maps,
-enums) is carried through as the exact bytes it arrived as. That is enough
-for the values anyone edits, and it makes the round trip exact whether or not
-every construct is understood.
+enums) is carried through as the exact bytes it arrived as, which makes the
+round trip exact whether or not every construct is understood.
+
+A game keeps most of what it saves INSIDE those structs, arrays and maps, so
+the numbers and switches in them are found too (see _Walk) and edited where
+they lie: each has a fixed width, so writing one changes no length anywhere.
+A construct that does not read exactly to its own end is left alone, as before.
 
 UE 5.4 rewrote the property tag. Instead of a type name followed by whatever
 extras that type needs, it writes a type TREE — a name and its parameters,
@@ -115,6 +119,253 @@ _SCALARS = {
 }
 _STRINGS = ("StrProperty", "NameProperty")
 
+# ── inside structs, arrays and maps ───────────────────────────────────────────────────────────────────────────
+# Structs the engine writes as plain numbers instead of a property list, with the names of their parts. Four
+# bytes a part before UE5, eight since (its "large world coordinates"): told by the size the struct has.
+_PLAIN_STRUCTS = {
+    "Vector": ("X", "Y", "Z"), "Vector2D": ("X", "Y"), "Vector4": ("X", "Y", "Z", "W"),
+    "Quat": ("X", "Y", "Z", "W"), "Rotator": ("Pitch", "Yaw", "Roll"), "LinearColor": ("R", "G", "B", "A"),
+    "IntPoint": ("X", "Y"), "IntVector": ("X", "Y", "Z"),
+}
+_WHOLE_STRUCTS = ("IntPoint", "IntVector")
+_TICKS_STRUCTS = ("DateTime", "Timespan")          # (one 64-bit count)
+_BARE_STRINGS = ("StrProperty", "NameProperty", "EnumProperty", "ObjectProperty")
+_FLOATS = ("FloatProperty", "DoubleProperty")
+_MAX_LEAVES = 60000            # values offered from inside one save's constructs
+_MAX_ELEMENTS = 4000           # a longer array or map is a table of the game's, not something to list
+_MAX_BYTES_LISTED = 64         # (a longer array of bytes is a picture or a packed blob)
+_MAX_DEPTH = 24
+
+
+class _Full(Exception):
+    """Enough values were found: the walk stops and keeps what it has."""
+
+
+class _Walk:
+    """Finds the numbers and switches inside ONE property's body (a struct, an array, a map).
+
+    A struct's body is a property list like the file's own: tags with a name, a type and a size, ended by
+    "None". An array is a count and its elements - plain ones side by side, structs after one tag that names
+    their type. A map is a count and its pairs, written without tags. Every construct says how many bytes it
+    takes, so each is checked against that: one that does not read exactly to its end gives up everything
+    found in it and is stepped over by its size. What is found is (label, kind, struct format, where in the
+    body); "?" is a switch, one byte.
+    """
+
+    def __init__(self, body: bytes, has_guid: bool, out: list, top: int):
+        self.r = _Reader(body)
+        self.has_guid = has_guid
+        self.out = out
+        self.top = top
+        self.mute = 0
+
+    def leaf(self, label: str, kind: str, fmt: str, at: int) -> None:
+        if self.mute:
+            return
+        if len(self.out) >= _MAX_LEAVES:
+            raise _Full()
+        self.out.append((self.top, label, kind, fmt, at))
+
+    def tag(self, ptype: str) -> dict:
+        """What a tag carries after its size and index, by its type."""
+        r = self.r
+        info = {}
+        if ptype == "BoolProperty":
+            info["bool_at"] = r.pos
+            r.u8()
+        elif ptype in ("ByteProperty", "EnumProperty"):
+            info["enum"] = r.string()
+        elif ptype in ("ArrayProperty", "SetProperty"):
+            info["inner"] = r.string()
+        elif ptype == "MapProperty":
+            info["key"] = r.string()
+            info["value"] = r.string()
+        elif ptype == "StructProperty":
+            info["struct"] = r.string()
+            r.take(16)
+        return info
+
+    def props(self, end: int, path: str, depth: int, exact: bool = True) -> None:
+        """A property list from the cursor to its "None" - at *end* exactly, unless more lists follow it."""
+        r = self.r
+        if depth > _MAX_DEPTH:
+            raise GvasError("constructs nested deeper than any real save")
+        while True:
+            name = r.string()
+            if name == "None":
+                break
+            if not name or r.pos >= end:
+                raise GvasError("not a property list")
+            ptype = r.string()
+            if not ptype.endswith("Property"):
+                raise GvasError("not a property list")
+            size = r.u32()
+            index = r.u32()
+            info = self.tag(ptype)
+            if self.has_guid and r.u8():
+                r.take(16)
+            start = r.pos
+            if start + size > end:
+                raise GvasError("a value runs past what holds it")
+            label = (f"{path}.{name}" if path else name) + (f"[{index}]" if index else "")
+            if ptype == "BoolProperty":
+                self.leaf(label, "bool", "?", info["bool_at"])
+            else:
+                mark = len(self.out)
+                try:
+                    self.value(ptype, info, start, size, label, depth)
+                except (GvasError, struct.error):
+                    del self.out[mark:]        # (not understood: stepped over by its size, as the top level does)
+            r.pos = start + size
+        if r.pos > end or (exact and r.pos != end):
+            raise GvasError("a struct does not end where it says")
+
+    def value(self, ptype: str, info: dict, start: int, size: int, label: str, depth: int) -> None:
+        end = start + size
+        if ptype in _SCALARS:
+            fmt, width = _SCALARS[ptype]
+            if size == width:
+                self.leaf(label, "float" if ptype in _FLOATS else "int", fmt, start)
+        elif ptype == "ByteProperty":
+            if size == 1 and info.get("enum") in ("None", ""):
+                self.leaf(label, "int", "<B", start)
+        elif ptype == "StructProperty":
+            self.struct(info.get("struct", ""), start, end, label, depth)
+        elif ptype == "ArrayProperty":
+            self.array(info.get("inner", ""), start, end, label, depth)
+        elif ptype == "MapProperty":
+            self.map(info.get("key", ""), info.get("value", ""), start, end, label, depth)
+
+    def struct(self, name: str, start: int, end: int, label: str, depth: int) -> None:
+        size = end - start
+        parts = _PLAIN_STRUCTS.get(name)
+        if parts is not None:
+            width = size // len(parts)
+            whole = name in _WHOLE_STRUCTS
+            fmt = {4: "<i" if whole else "<f", 8: "<q" if whole else "<d"}.get(width)
+            if fmt is None or width * len(parts) != size:
+                raise GvasError("a plain struct of an unexpected size")
+            for k, part in enumerate(parts):
+                self.leaf(f"{label}.{part}", "int" if whole else "float", fmt, start + k * width)
+            return
+        if name in _TICKS_STRUCTS and size == 8:
+            self.leaf(label, "int", "<q", start)
+            return
+        if name == "Guid" and size == 16:
+            return
+        self.r.pos = start
+        self.props(end, label, depth + 1)
+
+    def array(self, inner: str, start: int, end: int, label: str, depth: int) -> None:
+        r = self.r
+        r.pos = start
+        count = r.u32()
+        if count > _MAX_ELEMENTS:
+            return
+        room = end - r.pos
+        if inner in _SCALARS:
+            fmt, width = _SCALARS[inner]
+            if count * width != room:
+                raise GvasError("an array that does not fill its size")
+            for k in range(count):
+                self.leaf(f"{label}[{k}]", "float" if inner in _FLOATS else "int", fmt, r.pos + k * width)
+        elif inner == "BoolProperty":
+            if count != room:
+                raise GvasError("an array that does not fill its size")
+            for k in range(count):
+                self.leaf(f"{label}[{k}]", "bool", "?", r.pos + k)
+        elif inner == "ByteProperty":
+            if count == room and count <= _MAX_BYTES_LISTED:
+                for k in range(count):
+                    self.leaf(f"{label}[{k}]", "int", "<B", r.pos + k)
+        elif inner == "StructProperty":
+            r.string()                             # (the array's name again)
+            if r.string() != "StructProperty":
+                raise GvasError("an array of structs without their tag")
+            inner_size = r.u32()
+            r.u32()
+            name = r.string()
+            r.take(16)
+            if self.has_guid and r.u8():
+                r.take(16)
+            if r.pos + inner_size != end:
+                raise GvasError("an array of structs that does not fill its size")
+            if not count:
+                return
+            if name in _PLAIN_STRUCTS or name in _TICKS_STRUCTS or name == "Guid":
+                each = inner_size // count
+                if each * count != inner_size:
+                    raise GvasError("plain structs of uneven sizes")
+                first = r.pos
+                for k in range(count):
+                    self.struct(name, first + k * each, first + (k + 1) * each, f"{label}[{k}]", depth)
+                return
+            for k in range(count):
+                self.props(end, f"{label}[{k}]", depth + 1, exact=False)
+            if r.pos != end:
+                raise GvasError("an array of structs that does not end where it says")
+
+    def bare(self, ptype: str, label, depth: int, byte_is_name: bool, end: int) -> str:
+        """One value written without a tag (a map's key or value), from the cursor. With a *label* its numbers
+        are noted under it. Returns what to call it when it is a key."""
+        r = self.r
+        if ptype in _SCALARS:
+            fmt, width = _SCALARS[ptype]
+            at = r.pos
+            number = struct.unpack(fmt, r.take(width))[0]
+            if label is not None:
+                self.leaf(label, "float" if ptype in _FLOATS else "int", fmt, at)
+            return str(number)
+        if ptype == "BoolProperty":
+            at = r.pos
+            on = r.u8()
+            if label is not None:
+                self.leaf(label, "bool", "?", at)
+            return str(bool(on))
+        if ptype in _BARE_STRINGS or (ptype == "ByteProperty" and byte_is_name):
+            return r.string()
+        if ptype == "ByteProperty":
+            at = r.pos
+            number = r.u8()
+            if label is not None:
+                self.leaf(label, "int", "<B", at)
+            return str(number)
+        if ptype == "StructProperty":
+            if label is None:
+                self.mute += 1
+            try:
+                self.props(end, label or "", depth + 1, exact=False)
+            finally:
+                if label is None:
+                    self.mute -= 1
+            return ""
+        raise GvasError(f"{ptype} inside a map is not read")
+
+    def map(self, key: str, value: str, start: int, end: int, label: str, depth: int) -> None:
+        r = self.r
+        r.pos = start
+        if r.u32():
+            raise GvasError("a map with keys to remove")
+        count = r.u32()
+        if count > _MAX_ELEMENTS:
+            return
+        first = r.pos
+        # (a byte that stands for an enum is written as the enum's name: which of the two is told by reading
+        # the map to its end one way, then the other)
+        for byte_is_name in ((False, True) if "ByteProperty" in (key, value) else (False,)):
+            mark = len(self.out)
+            r.pos = first
+            try:
+                for n in range(count):
+                    name = self.bare(key, None, depth, byte_is_name, end)
+                    self.bare(value, f"{label}[{name if name else n}]", depth, byte_is_name, end)
+                if r.pos == end:
+                    return
+            except (GvasError, struct.error):
+                pass
+            del self.out[mark:]
+        raise GvasError("a map that does not read to its end")
+
 
 def _type_tree(r: "_Reader", depth: int = 0) -> str:
     """Read one node of a UE 5.4 property type name; return the name at its root.
@@ -149,6 +400,7 @@ class GvasSave:
         self.tail = b""
         self.engine = (0, 0)
         self.new_tag = False     # UE 5.4+ writes the tag differently
+        self.leaves = []         # the values inside structs, arrays and maps (see _Walk)
         self.raw_len = 0         # what load() was given, for plausibility
         # Version-driven layout decisions, forced. None = work it out from the
         # version in the file, which is what every normal read does. A caller
@@ -236,6 +488,29 @@ class GvasSave:
                 "bool": bool_value,
             })
         self.tail = data[r.pos:]
+        self._find_leaves(has_guid)
+
+    def _find_leaves(self, has_guid: bool) -> None:
+        """The numbers and switches inside each property that is a struct, an array or a map (_Walk). Never
+        fatal: a property that does not read is left as the bytes it is, which is all it was before."""
+        self.leaves = []
+        try:
+            for i, p in enumerate(self.props):
+                if p["type"] not in ("StructProperty", "ArrayProperty", "MapProperty"):
+                    continue
+                walk = _Walk(p["body"], has_guid, self.leaves, i)
+                mark = len(self.leaves)
+                try:
+                    walk.r = _Reader(p["extra"])
+                    info = walk.tag(p["type"])
+                    walk.r = _Reader(p["body"])
+                    walk.value(p["type"], info, 0, len(p["body"]), p["name"], 0)
+                except (GvasError, struct.error):
+                    del self.leaves[mark:]
+        except _Full:
+            logger.info(f"Unreal save: more than {_MAX_LEAVES} values inside its constructs; the rest is not listed")
+        except RecursionError:
+            self.leaves = []
 
     def _read_new_props(self, r: "_Reader", data: bytes) -> None:
         """The property list as UE 5.4 and later write it.
@@ -340,9 +615,27 @@ class GvasSave:
                     out.append((i, p["name"], "str", _Reader(p["body"]).string()))
                 except GvasError:
                     continue
+        base = len(self.props)
+        for k, (top, label, kind, fmt, at) in enumerate(self.leaves):
+            body = self.props[top]["body"]
+            if fmt == "?":
+                out.append((base + k, label, kind, body[at] > 0))
+            else:
+                out.append((base + k, label, kind, struct.unpack_from(fmt, body, at)[0]))
         return out
 
     def set_value(self, index: int, value) -> None:
+        if index >= len(self.props):
+            # A value inside a struct, an array or a map: written where it lies, in as many bytes as it had.
+            top, _label, kind, fmt, at = self.leaves[index - len(self.props)]
+            try:
+                raw = (bytes([1 if value else 0]) if fmt == "?"
+                       else struct.pack(fmt, float(value) if kind == "float" else int(value)))
+            except (struct.error, OverflowError, ValueError) as e:
+                raise GvasError(f"{value!r} does not fit this value ({e})") from e
+            body = self.props[top]["body"]
+            self.props[top]["body"] = body[:at] + raw + body[at + len(raw):]
+            return
         p = self.props[index]
         t = p["type"]
         if t == "BoolProperty":

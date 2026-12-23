@@ -1903,6 +1903,7 @@ class GameCard(_GameItemMixin, QFrame, ThemedMixin):
         _title_row.addWidget(self._name_lbl, 1)
         _title_row.addWidget(self._version_lbl, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         bl.addLayout(_title_row)
+        self._version_lbl.show_if_wanted()      # (fitted before it had a parent: see MarqueeLabel.fit)
 
         # Status row: status label + compact sync button side-by-side
         _status_row = QHBoxLayout()
@@ -2220,6 +2221,7 @@ class GameRow(_GameItemMixin, QFrame, ThemedMixin):
         self._version_lbl.setVisible(False)
         zone.addWidget(self._name_lbl, 0)
         zone.addWidget(self._version_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._version_lbl.show_if_wanted()
         zone.addStretch(1)
         # A bare QLabel compresses to a sliver at narrow widths, so list rows
         # became a wall of buttons with the title gone — the "list view cut

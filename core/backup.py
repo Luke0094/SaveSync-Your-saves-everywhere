@@ -4906,6 +4906,80 @@ class BackupManager(QObject):
                 out[str(save_path).casefold()] = names
         return out
 
+    # ── What the player took off the game is not offered back ────────────
+    #
+    # A backup keeps what the game's save paths were when it was made. Take a path off the game afterwards - the
+    # trash in the save panel or in Add/Edit, the tick beside it, a file unticked or binned in its list - and the
+    # backups made before still hold it. Asked "is there something to download for this game?", they answered yes:
+    # the game had no saves of its own left on disk (its only paths had just been removed), its history and the
+    # cloud were full, so the next launch offered to download - and a yes put back, files and save paths alike,
+    # exactly what had just been excluded.
+
+    @staticmethod
+    def _excluded_sources(game_id: str, lib_entry=None) -> tuple:
+        """``(paths, files)`` the player excluded for *game_id*: the rule keys of the paths trashed (not one the
+        game lists again today) or unticked, and ``{save path: {relative name}}`` of the files unticked."""
+        from core.save_detector import _rule_key
+        if lib_entry is None:
+            lib_entry = _library_entry(game_id)
+        try:
+            from core.config_manager import get_config
+            trashed = list((get_config().get("auto_scan_deleted_paths", {}) or {}).get(game_id) or [])
+        except Exception:
+            trashed = []
+        listed = {_rule_key(p) for p in (getattr(lib_entry, "save_paths", None) or []) if p}
+        unticked = {_rule_key(p) for p in (getattr(lib_entry, "excluded_save_paths", None) or []) if p}
+        paths = ({_rule_key(p) for p in trashed if p} - listed) | unticked
+        return paths, BackupManager._excluded_files_for(game_id)
+
+    def holds_only_excluded(self, entry: BackupEntry, lib_entry=None, _excluded=None) -> bool:
+        """True when everything *entry* would bring back is something the player has since excluded for its game
+        (see _excluded_sources): every save path it was made from is one, or holds only files that are. False
+        when it holds anything else, or when what it holds cannot be told (no save paths on record)."""
+        from core.save_detector import _rule_key
+        paths, files = _excluded if _excluded is not None else self._excluded_sources(entry.game_id, lib_entry)
+        if not (paths or files) or not entry.save_paths:
+            return False
+        manifest = (entry.cloud_metadata or {}).get("file_manifest") or {}
+        arcs = [str(a).replace("\\", "/") for a in manifest]
+        hit = False
+        for sp in entry.save_paths:
+            if not sp:
+                continue
+            if _rule_key(sp) in paths:
+                hit = True
+                continue
+            if str(sp).lower().startswith("registry:"):
+                return False
+            base = os.path.basename(os.path.normpath(str(sp)))
+            parent = os.path.dirname(os.path.normpath(str(sp)))
+            mine = [a for a in arcs if a == base or a.startswith(base + "/")]
+            if not mine:
+                continue                    # this backup holds nothing from that path
+            unticked = files.get(str(sp).casefold()) or set()
+            for arc in mine:
+                rel = arc[len(base) + 1:].casefold()
+                if rel and rel in unticked:
+                    continue
+                if _rule_key(os.path.join(parent, arc)) in paths:
+                    continue
+                return False
+            hit = True
+        return hit
+
+    def history_only_excluded(self, game_id: str, lib_entry=None) -> bool:
+        """True when *game_id* has backups and every one of them holds only what the player has since excluded
+        (holds_only_excluded): there is nothing in its history to offer back."""
+        try:
+            backups = self.get_backups_for_game(game_id)
+            if not backups:
+                return False
+            excluded = self._excluded_sources(game_id, lib_entry)
+            return all(self.holds_only_excluded(b, lib_entry, _excluded=excluded) for b in backups)
+        except Exception:
+            logger.debug("Could not compare %s's backups with its excluded paths", game_id, exc_info=True)
+            return False
+
     def archive_roots(self, entry: BackupEntry) -> list:
         """One record per folder this archive holds, in the zip's own order.
 

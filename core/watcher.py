@@ -2679,6 +2679,21 @@ def get_pending_save_paths(game_id: str, exe_dir: str = "") -> list[str]:
         if key not in seen:
             seen.add(key)
             out.append(cand)
+            if cand is fp:
+                # A single file, because its folder is a root: one slot of a numbered save set brings the
+                # rest of the set along (Save06.rvdata2 written → Save01, Save02... too), as its folder would
+                # have - see core.save_detector.save_set_siblings.
+                try:
+                    from core.save_detector import save_set_siblings
+                    for sib in save_set_siblings(fp):
+                        sib_key = os.path.normcase(os.path.normpath(sib))
+                        if sib_key not in seen:
+                            seen.add(sib_key)
+                            out.append(sib)
+                            if key in save_like:
+                                save_like.add(sib_key)
+                except Exception:
+                    pass
     # PRIORITY: folders that hold something that looks like a save come first (the sort is stable: the rest keep the order they came in).
     out.sort(key=lambda p: os.path.normcase(os.path.normpath(p)) not in save_like)
     # Files queued before the user rejected their folder (it can happen

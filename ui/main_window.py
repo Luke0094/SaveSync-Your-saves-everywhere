@@ -8713,6 +8713,16 @@ class MainWindow(CloudFlowsMixin, QMainWindow):
             self._backup_batch_notice.update_progress(done, total, entry.name)
         config = get_config()
         max_mb = config.get("max_backup_size_mb", 512)
+        # A slot the player used for the first time (Save07.rvdata2, beside the Save04-06 the game already
+        # tracks) is part of the set: it joins the save paths here, before the backup that should hold it, instead
+        # of waiting to be found, proposed and confirmed on its own. Confirmed paths only - a list still to be
+        # approved is the confirmation panel's.
+        if entry.save_paths and not (entry.requires_confirmation and not entry.save_paths_confirmed):
+            try:
+                if get_library().adopt_save_set_files(game_id):
+                    entry = get_library().get_by_id(game_id) or entry
+            except Exception:
+                logger.debug("Could not complete the save sets of %s", game_id, exc_info=True)
         name = entry.name
         save_paths = list(entry.save_paths or [])
         exe_path = entry.exe_path
